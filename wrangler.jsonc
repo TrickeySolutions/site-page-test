@@ -1,0 +1,62 @@
+{
+	"name": "site-page-test",
+	"main": "src/index.ts",
+	"compatibility_date": "2024-11-27",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"observability": {
+		"enabled": true
+	},
+	"browser": {
+		"binding": "BROWSER"
+	},
+	"r2_buckets": [
+		{
+			"binding": "TEST_ARTIFACTS",
+			"bucket_name": "test-artifacts"
+		}
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "site-page-test-db",
+			"database_id": "40821443-a29c-41ef-b835-43cefbf44f21"
+		}
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "TENANT",
+				"class_name": "Tenant",
+				"script_name": "site-page-test"
+			},
+			{
+				"name": "FFMPEG_CONTAINER",
+				"class_name": "FFmpegContainer"
+			}
+		]
+	},
+	"workflows": [
+		{
+			"name": "test-workflow",
+			"binding": "WORKFLOWS",
+			"class_name": "TestWorkflow"
+		}
+	],
+	"containers": [
+		{
+			"class_name": "FFmpegContainer",
+			"image": "./container/Dockerfile"
+		}
+	],
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"Tenant",
+				"FFmpegContainer"
+			]
+		}
+	]
+}
