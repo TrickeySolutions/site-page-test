@@ -70,40 +70,149 @@ export async function captureTest(
 		await cdp.send('Performance.enable');
 		await cdp.send('Page.enable');
 
-		// Navigate to URL with graceful timeout handling
+		// ============================================================
+		// HIGH-FPS VIDEO CAPTURE using CDP Screencast
+		// This captures frames at up to 60fps during page load
+		// ============================================================
+		
+		const frames: { data: Uint8Array; timestamp: number }[] = [];
+		const MAX_FRAMES = 600; // Cap at 600 frames (~10 seconds at 60fps)
+		const captureStartTime = Date.now();
+		let screencastActive = true;
+		
+		// Helper function to decode base64 to Uint8Array (works reliably in Workers)
+		const base64ToUint8Array = (base64: string): Uint8Array => {
+			const binaryString = atob(base64);
+			const len = binaryString.length;
+			const bytes = new Uint8Array(len);
+			for (let i = 0; i < len; i++) {
+				bytes[i] = binaryString.charCodeAt(i);
+			}
+			return bytes;
+		};
+
+		// Set up screencast frame handler BEFORE starting screencast
+		cdp.on('Page.screencastFrame', async (event: any) => {
+			if (!screencastActive || frames.length >= MAX_FRAMES) return;
+			
+			try {
+				// Decode base64 frame data using reliable method
+				const frameData = base64ToUint8Array(event.data);
+				frames.push({ 
+					data: frameData, 
+					timestamp: Date.now() - captureStartTime 
+				});
+				
+				// Acknowledge frame to receive the next one
+				await cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId });
+				
+				if (frames.length % 50 === 0) {
+					console.log(`[Capture] Captured ${frames.length} frames...`);
+				}
+			} catch (e) {
+				console.log('[Capture] Frame capture error:', e instanceof Error ? e.message : String(e));
+			}
+		});
+
+		// Start screencast - capture at high framerate
+		// Using JPEG for better performance (smaller frames, faster encode)
+		console.log('[Capture] Starting screencast for video capture');
+		await cdp.send('Page.startScreencast', {
+			format: 'jpeg',
+			quality: 80,
+			maxWidth: 1280,
+			maxHeight: 720,
+			everyNthFrame: 1, // Capture every frame
+		});
+
+		// Navigate to URL
 		console.log('[Capture] Navigating to:', url);
+		const navigationStart = Date.now();
+		
 		try {
-			// Use 'load' instead of 'networkidle0' as some sites never become idle
-			// networkidle0 waits for zero network connections for 500ms, which may never happen
 			await page.goto(url, { 
-				waitUntil: 'load', // 'load' fires when the load event fires
-				timeout: 60000 // 60 seconds
+				waitUntil: 'load',
+				timeout: 60000
 			});
 			console.log('[Capture] Navigation complete');
 		} catch (navError) {
-			// If navigation times out, try to continue with partial metrics
 			const errorMsg = navError instanceof Error ? navError.message : String(navError);
-			console.log('[Capture] Navigation timeout/error, continuing with partial metrics:', errorMsg);
-			
-			// Wait a bit to let the page settle
-			await new Promise(resolve => setTimeout(resolve, 3000));
+			console.log('[Capture] Navigation timeout/error, continuing:', errorMsg);
 		}
 
-		// Take screenshot (even if navigation had issues)
-		console.log('[Capture] Taking screenshot');
+		// Continue capturing for a bit after load to catch late rendering
+		await new Promise(resolve => setTimeout(resolve, 2000));
+		
+		// Stop screencast
+		screencastActive = false;
+		await cdp.send('Page.stopScreencast');
+		console.log(`[Capture] Screencast stopped. Captured ${frames.length} frames in ${Date.now() - captureStartTime}ms`);
+
+		// Take final high-quality PNG screenshot
+		console.log('[Capture] Taking final screenshot');
 		let screenshot;
 		try {
 			screenshot = await page.screenshot({ type: 'png', fullPage: false });
 			
-			// Upload screenshot to R2
+			// Upload main screenshot to R2
 			await env.TEST_ARTIFACTS.put(`${r2Path}/screenshot.png`, screenshot, {
-				httpMetadata: {
-					contentType: 'image/png',
-				},
+				httpMetadata: { contentType: 'image/png' },
 			});
-			console.log('[Capture] Screenshot uploaded');
+			console.log('[Capture] Main screenshot uploaded');
+			
+				// Upload video frames to R2
+				// For large frame counts, we batch the uploads
+				if (frames.length > 0) {
+					console.log(`[Capture] Uploading ${frames.length} video frames...`);
+					
+					// Log first frame size to verify data integrity
+					console.log(`[Capture] First frame size: ${frames[0].data.length} bytes`);
+					
+					// Calculate actual FPS achieved
+					const totalDuration = frames[frames.length - 1].timestamp;
+					const actualFps = totalDuration > 0 ? (frames.length / (totalDuration / 1000)).toFixed(1) : 0;
+					console.log(`[Capture] Achieved ~${actualFps} fps over ${totalDuration}ms`);
+					
+					// Upload frames in batches to avoid timeout
+					const BATCH_SIZE = 50;
+					for (let batchStart = 0; batchStart < frames.length; batchStart += BATCH_SIZE) {
+						const batchEnd = Math.min(batchStart + BATCH_SIZE, frames.length);
+						const batchPromises = [];
+						
+						for (let i = batchStart; i < batchEnd; i++) {
+							const frameKey = `${r2Path}/frames/frame_${String(i).padStart(5, '0')}.jpg`;
+							batchPromises.push(
+								env.TEST_ARTIFACTS.put(frameKey, frames[i].data, {
+									httpMetadata: { contentType: 'image/jpeg' },
+								})
+							);
+						}
+						
+						await Promise.all(batchPromises);
+						console.log(`[Capture] Uploaded frames ${batchStart}-${batchEnd - 1}`);
+					}
+				
+				// Save frame metadata for video generation
+				const frameMetadata = {
+					frameCount: frames.length,
+					totalDuration,
+					actualFps: parseFloat(actualFps as string),
+					format: 'jpeg',
+					resolution: { width: 1280, height: 720 },
+					timestamps: frames.map(f => f.timestamp),
+				};
+				
+				await env.TEST_ARTIFACTS.put(
+					`${r2Path}/video-metadata.json`,
+					JSON.stringify(frameMetadata),
+					{ httpMetadata: { contentType: 'application/json' } }
+				);
+				console.log('[Capture] Video metadata saved');
+			}
+			
+			console.log('[Capture] All frames uploaded');
 		} catch (screenshotError) {
-			console.log('[Capture] Screenshot failed:', screenshotError instanceof Error ? screenshotError.message : String(screenshotError));
+			console.log('[Capture] Screenshot/upload failed:', screenshotError instanceof Error ? screenshotError.message : String(screenshotError));
 		}
 
 		// Wait a bit for metrics to stabilize
@@ -152,67 +261,84 @@ export async function captureTest(
 			console.log('[Capture] Failed to collect basic metrics:', metricsError instanceof Error ? metricsError.message : String(metricsError));
 		}
 
-		// Get Web Vitals with fallback
-		let webVitals: any = { lcp: undefined, fcp: undefined, cls: undefined };
+		// Get Web Vitals using buffered entries (works after page load)
+		let webVitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
 		try {
 			webVitals = await page.evaluate(() => {
-				return new Promise((resolve) => {
-					const vitals: any = {};
-					
-					// Try to get paint entries directly first (faster than observers)
+				const vitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
+				
+				// Get FCP from paint entries (always available after paint)
+				try {
+					const paintEntries = (performance as any).getEntriesByType('paint');
+					const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
+					if (fcpEntry) vitals.fcp = fcpEntry.startTime;
+				} catch (e) {}
+				
+				// Get LCP from buffered entries
+				try {
+					const lcpEntries = (performance as any).getEntriesByType('largest-contentful-paint');
+					if (lcpEntries && lcpEntries.length > 0) {
+						vitals.lcp = lcpEntries[lcpEntries.length - 1].startTime;
+					}
+				} catch (e) {}
+				
+				// If LCP not available via getEntriesByType, try PerformanceObserver with buffered flag
+				if (vitals.lcp === undefined) {
 					try {
-						const paintEntries = (performance as any).getEntriesByType('paint');
-						const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
-						if (fcpEntry) vitals.fcp = fcpEntry.startTime;
-					} catch (e) {}
-					
-					// LCP
-					try {
-						new (window as any).PerformanceObserver((list: any) => {
+						// Use buffered: true to get entries that already occurred
+						const lcpObserver = new (window as any).PerformanceObserver((list: any) => {
 							const entries = list.getEntries();
-							const lastEntry = entries[entries.length - 1];
-							vitals.lcp = lastEntry.startTime;
-							if (vitals.fcp && vitals.cls !== undefined) resolve(vitals);
-						}).observe({ entryTypes: ['largest-contentful-paint'] });
-					} catch (e) {
-						// PerformanceObserver not available
-					}
-
-					// FCP (if not already set)
-					if (!vitals.fcp) {
-						try {
-							new (window as any).PerformanceObserver((list: any) => {
-								const entries = list.getEntries();
-								vitals.fcp = entries[0]?.startTime;
-								if (vitals.lcp && vitals.cls !== undefined) resolve(vitals);
-							}).observe({ entryTypes: ['paint'] });
-						} catch (e) {
-							// PerformanceObserver not available
-						}
-					}
-
-					// CLS
-					let clsValue = 0;
-					try {
-						new (window as any).PerformanceObserver((list: any) => {
-							for (const entry of list.getEntries()) {
-								if (!(entry as any).hadRecentInput) {
-									clsValue += (entry as any).value;
-								}
+							if (entries.length > 0) {
+								vitals.lcp = entries[entries.length - 1].startTime;
 							}
-							vitals.cls = clsValue;
-							if (vitals.lcp && vitals.fcp) resolve(vitals);
-						}).observe({ entryTypes: ['layout-shift'] });
-					} catch (e) {
-						// PerformanceObserver not available
-						vitals.cls = 0;
+						});
+						lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
+						// Give it a moment to process buffered entries
+					} catch (e) {}
+				}
+				
+				// Get CLS from buffered layout-shift entries
+				try {
+					const layoutShiftEntries = (performance as any).getEntriesByType('layout-shift');
+					if (layoutShiftEntries && layoutShiftEntries.length > 0) {
+						let clsValue = 0;
+						layoutShiftEntries.forEach((entry: any) => {
+							if (!entry.hadRecentInput) {
+								clsValue += entry.value;
+							}
+						});
+						vitals.cls = clsValue;
 					}
-
-					// Timeout after 3 seconds (reduced from 5)
-					(window as any).setTimeout(() => resolve(vitals), 3000);
-				});
+				} catch (e) {}
+				
+				// If CLS not available via getEntriesByType, try PerformanceObserver with buffered flag
+				if (vitals.cls === 0) {
+					try {
+						const clsObserver = new (window as any).PerformanceObserver((list: any) => {
+							let clsValue = 0;
+							list.getEntries().forEach((entry: any) => {
+								if (!entry.hadRecentInput) {
+									clsValue += entry.value;
+								}
+							});
+							vitals.cls = clsValue;
+						});
+						clsObserver.observe({ type: 'layout-shift', buffered: true });
+					} catch (e) {}
+				}
+				
+				// Fallback: if LCP still undefined, use loadEvent or domContentLoaded as approximation
+				if (vitals.lcp === undefined) {
+					const navEntry = (performance as any).getEntriesByType('navigation')[0];
+					if (navEntry) {
+						// Use domContentLoaded as a rough LCP approximation
+						vitals.lcp = navEntry.domContentLoadedEventEnd || navEntry.loadEventEnd;
+					}
+				}
+				
+				return vitals;
 			});
-			console.log('[Capture] Web Vitals collected');
+			console.log('[Capture] Web Vitals collected:', JSON.stringify(webVitals));
 		} catch (vitalsError) {
 			console.log('[Capture] Failed to collect Web Vitals:', vitalsError instanceof Error ? vitalsError.message : String(vitalsError));
 		}
