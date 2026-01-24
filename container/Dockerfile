@@ -1,7 +1,7 @@
 FROM node:alpine
 
 # Install FFmpeg
-RUN apk add --no-cache ffmpeg
+RUN sed -i 's|https://|http://|g' /etc/apk/repositories && apk update && apk add --no-cache ffmpeg
 
 WORKDIR /app
 
