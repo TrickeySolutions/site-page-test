@@ -172,6 +172,18 @@ export class FFmpegContainer {
 			// Get container port
 			const port = container.getTcpPort(8080);
 
+			// Fetch video metadata for timing information
+			let videoMetadata: any = {};
+			try {
+				const metadataObj = await (this.env as any).TEST_ARTIFACTS.get(`${r2Path}/video-metadata.json`);
+				if (metadataObj) {
+					videoMetadata = JSON.parse(await metadataObj.text());
+					console.log(`[FFmpegDO] Video metadata: ${videoMetadata.frameCount} frames, ${videoMetadata.totalDuration}ms total, load at ${videoMetadata.loadCompleteTime}ms`);
+				}
+			} catch (e) {
+				console.log('[FFmpegDO] Could not load video metadata, using defaults');
+			}
+
 			// Fetch all frames from R2 and send them to the container
 			// This avoids the callback problem (container can't call back to DO)
 			console.log(`[FFmpegDO] Fetching ${frameCount} frames from R2...`);
@@ -194,20 +206,23 @@ export class FFmpegContainer {
 					framesData.push(base64);
 				}
 				
-				if (i % 20 === 0) {
+				if (i % 50 === 0) {
 					console.log(`[FFmpegDO] Fetched frame ${i}/${frameCount}`);
 				}
 			}
 			
-			console.log(`[FFmpegDO] Sending ${framesData.length} frames to container...`);
+			console.log(`[FFmpegDO] Sending ${framesData.length} frames to container with timing data...`);
 
-			// Call container with frames data included
+			// Call container with frames data and timing metadata
 			const containerResponse = await port.fetch('http://container/process-video', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					jobId,
-					frames: framesData, // Send frames directly
+					frames: framesData,
+					timestamps: videoMetadata.timestamps || [],
+					loadCompleteTime: videoMetadata.loadCompleteTime || videoMetadata.totalDuration || 5000,
+					totalDuration: videoMetadata.totalDuration || 5000,
 					r2Path,
 				}),
 			});
@@ -267,8 +282,44 @@ export class FFmpegContainer {
 
 		} catch (error) {
 			console.error('[FFmpegDO] Error processing video:', error);
+			
+			// On container connection failure, fallback to metadata-only mode
+			// This allows client-side frame playback as an alternative
+			const errorMessage = error instanceof Error ? error.message : String(error);
+			const isContainerError = errorMessage.includes('Connection refused') || 
+									 errorMessage.includes('container port');
+			
+			if (isContainerError && this.currentJob) {
+				console.log('[FFmpegDO] Container unavailable, falling back to metadata mode');
+				
+				// Save metadata for client-side playback (fallback)
+				const frameMetadata = {
+					frameCount: this.currentJob.frameCount,
+					framesPath: `${this.currentJob.r2Path}/frames/`,
+					format: 'jpeg',
+					createdAt: Date.now(),
+					fallbackMode: true,
+					containerError: errorMessage,
+				};
+				
+				await (this.env as any).TEST_ARTIFACTS.put(
+					`${this.currentJob.r2Path}/video-metadata.json`,
+					JSON.stringify(frameMetadata),
+					{ httpMetadata: { contentType: 'application/json' } }
+				);
+				
+				return new Response(JSON.stringify({
+					success: true,
+					frameCount: this.currentJob.frameCount,
+					fallbackMode: true,
+					message: 'Container unavailable - using client-side frame playback',
+				}), {
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			
 			return new Response(JSON.stringify({ 
-				error: error instanceof Error ? error.message : String(error) 
+				error: errorMessage 
 			}), {
 				status: 500,
 				headers: { 'Content-Type': 'application/json' }

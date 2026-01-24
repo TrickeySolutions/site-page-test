@@ -5,18 +5,48 @@
 	"compatibility_flags": [
 		"nodejs_compat"
 	],
+	// Observability configuration - enables traces, logs, and metrics in Cloudflare dashboard
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"head_sampling_rate": 1,  // Sample 100% of requests for traces (adjust for production)
+		"logs": {
+			"enabled": true,
+			"invocation_logs": true,  // Capture console.log output
+			"head_sampling_rate": 1   // Sample 100% of logs
+		},
+		"traces": {
+			"enabled": true
+		}
 	},
+	// Enable log push to external destinations
+	"logpush": true,
+
+	// Tail workers for log push - uncomment when you create a tail worker
+	// "tail_consumers": [
+	// 	{ "service": "site-page-test-log-consumer" }
+	// ],
+	// Analytics Engine for custom metrics
+	"analytics_engine_datasets": [
+		{
+			"binding": "METRICS",
+			"dataset": "site_page_test_metrics"
+		}
+	],
 	"browser": {
 		"binding": "BROWSER"
 	},
 	"r2_buckets": [
 		{
 			"binding": "TEST_ARTIFACTS",
-			"bucket_name": "test-artifacts"
+			"bucket_name": "test-artifacts",
+			"preview_bucket_name": "test-artifacts"
 		}
 	],
+
+	"assets": {
+		"directory": "./public",
+		"binding": "ASSETS"
+	},
 	"d1_databases": [
 		{
 			"binding": "DB",

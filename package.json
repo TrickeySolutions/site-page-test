@@ -5,9 +5,11 @@
 	"scripts": {
 		"d1:migrate:local": "wrangler d1 migrations apply site-page-test-db --local",
 		"d1:migrate:remote": "wrangler d1 migrations apply site-page-test-db --remote",
-		"deploy": "wrangler deploy",
-		"deploy:migrate": "npm run d1:migrate:remote && wrangler deploy",
-		"dev": "npm run d1:migrate:local && wrangler dev",
+		"build:frontend": "cd frontend && npm run build",
+		"deploy": "npm run build:frontend && wrangler deploy",
+		"deploy:migrate": "npm run d1:migrate:remote && npm run deploy",
+		"dev": "npm run build:frontend && npm run d1:migrate:local && wrangler dev",
+		"dev:watch": "concurrently \"cd frontend && npm run dev\" \"npm run d1:migrate:local && wrangler dev\"",
 		"start": "wrangler dev",
 		"test": "vitest",
 		"cf-typegen": "wrangler types"

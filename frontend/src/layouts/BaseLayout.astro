@@ -1,0 +1,65 @@
+---
+interface Props {
+  title: string;
+}
+
+const { title } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Web Performance Testing Platform on Cloudflare" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>{title} | Site Page Test</title>
+  </head>
+  <body class="min-h-screen bg-gray-50 text-gray-900">
+    <nav class="bg-cf-dark text-white shadow-lg">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div class="flex items-center justify-between h-16">
+          <div class="flex items-center">
+            <a href="/" class="flex items-center space-x-2">
+              <svg class="w-8 h-8 text-cf-orange" fill="currentColor" viewBox="0 0 24 24">
+                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" fill="none" />
+              </svg>
+              <span class="font-bold text-xl">Site Page Test</span>
+            </a>
+          </div>
+          <div class="flex items-center space-x-4">
+            <a href="/dashboard" class="hover:text-cf-orange transition-colors">Dashboard</a>
+            <a href="/settings" class="hover:text-cf-orange transition-colors">Settings</a>
+          </div>
+        </div>
+      </div>
+    </nav>
+
+    <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+      <slot />
+    </main>
+
+    <footer class="bg-gray-100 border-t mt-auto">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <div class="flex items-center justify-between text-sm text-gray-500">
+          <p>Built on Cloudflare's Developer Platform</p>
+          <div class="flex items-center space-x-4">
+            <span>Workers</span>
+            <span>•</span>
+            <span>Durable Objects</span>
+            <span>•</span>
+            <span>R2</span>
+            <span>•</span>
+            <span>D1</span>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
+
+<style is:global>
+  @tailwind base;
+  @tailwind components;
+  @tailwind utilities;
+</style>
