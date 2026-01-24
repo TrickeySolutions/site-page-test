@@ -72,13 +72,17 @@ export async function captureTest(
 
 		// ============================================================
 		// HIGH-FPS VIDEO CAPTURE using CDP Screencast
-		// This captures frames at up to 60fps during page load
+		// Captures frames during page load + post-load period for smooth video
+		// Similar to WebPageTest filmstrip view
 		// ============================================================
 		
 		const frames: { data: Uint8Array; timestamp: number }[] = [];
-		const MAX_FRAMES = 600; // Cap at 600 frames (~10 seconds at 60fps)
+		const MAX_FRAMES = 900; // Cap at 900 frames (~15 seconds at 60fps)
+		const MIN_CAPTURE_DURATION = 5000; // Minimum 5 seconds of capture
+		const POST_LOAD_CAPTURE = 2000; // Continue capturing 2 seconds after load
 		const captureStartTime = Date.now();
 		let screencastActive = true;
+		let loadCompleteTime: number | null = null;
 		
 		// Helper function to decode base64 to Uint8Array (works reliably in Workers)
 		const base64ToUint8Array = (base64: string): Uint8Array => {
@@ -125,6 +129,141 @@ export async function captureTest(
 			everyNthFrame: 1, // Capture every frame
 		});
 
+		// Set up Web Vitals observers BEFORE navigation
+		// This is critical - LCP/CLS/TBT observers must be registered before page load to capture entries
+		await page.evaluateOnNewDocument(() => {
+			// Store vitals on window for later retrieval
+			(window as any).__webVitals = {
+				lcp: undefined,
+				lcpElement: undefined,
+				fcp: undefined,
+				cls: 0,
+				clsEntries: [],
+				// TBT: Total Blocking Time - sum of long task durations over 50ms
+				tbt: 0,
+				longTasks: [],
+				// INP: Interaction to Next Paint - worst interaction latency
+				inp: undefined,
+				interactions: [],
+				// First Input Delay
+				fid: undefined,
+			};
+
+			// LCP Observer - captures the largest contentful paint
+			try {
+				const lcpObserver = new PerformanceObserver((list) => {
+					const entries = list.getEntries();
+					if (entries.length > 0) {
+						const lastEntry = entries[entries.length - 1] as any;
+						(window as any).__webVitals.lcp = lastEntry.startTime;
+						(window as any).__webVitals.lcpElement = lastEntry.element?.tagName || 'unknown';
+					}
+				});
+				lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
+			} catch (e) {
+				console.log('LCP observer not supported');
+			}
+
+			// FCP Observer - captures first contentful paint
+			try {
+				const paintObserver = new PerformanceObserver((list) => {
+					const entries = list.getEntries();
+					const fcpEntry = entries.find((e) => e.name === 'first-contentful-paint');
+					if (fcpEntry) {
+						(window as any).__webVitals.fcp = fcpEntry.startTime;
+					}
+				});
+				paintObserver.observe({ type: 'paint', buffered: true });
+			} catch (e) {
+				console.log('Paint observer not supported');
+			}
+
+			// CLS Observer - accumulates layout shift scores
+			try {
+				const clsObserver = new PerformanceObserver((list) => {
+					for (const entry of list.getEntries() as any[]) {
+						if (!entry.hadRecentInput) {
+							(window as any).__webVitals.cls += entry.value;
+							(window as any).__webVitals.clsEntries.push({
+								value: entry.value,
+								startTime: entry.startTime,
+							});
+						}
+					}
+				});
+				clsObserver.observe({ type: 'layout-shift', buffered: true });
+			} catch (e) {
+				console.log('CLS observer not supported');
+			}
+
+			// Long Tasks Observer - for TBT (Total Blocking Time) calculation
+			// TBT = sum of (task duration - 50ms) for all tasks > 50ms
+			try {
+				const longTaskObserver = new PerformanceObserver((list) => {
+					for (const entry of list.getEntries()) {
+						const blockingTime = entry.duration - 50; // Time over 50ms threshold
+						if (blockingTime > 0) {
+							(window as any).__webVitals.tbt += blockingTime;
+							(window as any).__webVitals.longTasks.push({
+								duration: entry.duration,
+								blockingTime: blockingTime,
+								startTime: entry.startTime,
+							});
+						}
+					}
+				});
+				longTaskObserver.observe({ type: 'longtask', buffered: true });
+			} catch (e) {
+				console.log('Long Tasks observer not supported');
+			}
+
+			// Event Timing Observer - for INP (Interaction to Next Paint) and FID
+			try {
+				const eventTimingObserver = new PerformanceObserver((list) => {
+					for (const entry of list.getEntries() as any[]) {
+						// FID is the first input's processing delay
+						if ((window as any).__webVitals.fid === undefined && entry.processingStart) {
+							(window as any).__webVitals.fid = entry.processingStart - entry.startTime;
+						}
+						
+						// INP tracks the worst interaction latency
+						// Duration includes input delay + processing time + presentation delay
+						if (entry.duration > 0) {
+							(window as any).__webVitals.interactions.push({
+								duration: entry.duration,
+								type: entry.name,
+								startTime: entry.startTime,
+							});
+							
+							// Update INP if this interaction is worse
+							const currentInp = (window as any).__webVitals.inp;
+							if (currentInp === undefined || entry.duration > currentInp) {
+								(window as any).__webVitals.inp = entry.duration;
+							}
+						}
+					}
+				});
+				eventTimingObserver.observe({ type: 'event', buffered: true, durationThreshold: 16 } as any);
+			} catch (e) {
+				console.log('Event Timing observer not supported');
+			}
+
+			// First Input Delay Observer (fallback for older browsers)
+			try {
+				const fidObserver = new PerformanceObserver((list) => {
+					const entries = list.getEntries();
+					if (entries.length > 0 && (window as any).__webVitals.fid === undefined) {
+						const firstInput = entries[0] as any;
+						(window as any).__webVitals.fid = firstInput.processingStart - firstInput.startTime;
+					}
+				});
+				fidObserver.observe({ type: 'first-input', buffered: true });
+			} catch (e) {
+				console.log('FID observer not supported');
+			}
+		});
+		console.log('[Capture] Web Vitals observers injected (LCP, FCP, CLS, TBT, INP, FID)');
+
 		// Navigate to URL
 		console.log('[Capture] Navigating to:', url);
 		const navigationStart = Date.now();
@@ -134,19 +273,29 @@ export async function captureTest(
 				waitUntil: 'load',
 				timeout: 60000
 			});
-			console.log('[Capture] Navigation complete');
+			loadCompleteTime = Date.now() - captureStartTime;
+			console.log(`[Capture] Navigation complete at ${loadCompleteTime}ms`);
 		} catch (navError) {
 			const errorMsg = navError instanceof Error ? navError.message : String(navError);
 			console.log('[Capture] Navigation timeout/error, continuing:', errorMsg);
+			loadCompleteTime = Date.now() - captureStartTime;
 		}
 
-		// Continue capturing for a bit after load to catch late rendering
-		await new Promise(resolve => setTimeout(resolve, 2000));
+		// Continue capturing after load completes to:
+		// 1. Catch late-rendering content (lazy-loaded images, animations)
+		// 2. Ensure minimum video duration for meaningful playback
+		const elapsedSoFar = Date.now() - captureStartTime;
+		const remainingMinCapture = Math.max(0, MIN_CAPTURE_DURATION - elapsedSoFar);
+		const postLoadWait = Math.max(POST_LOAD_CAPTURE, remainingMinCapture);
+		
+		console.log(`[Capture] Continuing capture for ${postLoadWait}ms (elapsed: ${elapsedSoFar}ms)`);
+		await new Promise(resolve => setTimeout(resolve, postLoadWait));
 		
 		// Stop screencast
 		screencastActive = false;
 		await cdp.send('Page.stopScreencast');
-		console.log(`[Capture] Screencast stopped. Captured ${frames.length} frames in ${Date.now() - captureStartTime}ms`);
+		const totalCaptureTime = Date.now() - captureStartTime;
+		console.log(`[Capture] Screencast stopped. Captured ${frames.length} frames in ${totalCaptureTime}ms`);
 
 		// Take final high-quality PNG screenshot
 		console.log('[Capture] Taking final screenshot');
@@ -193,9 +342,11 @@ export async function captureTest(
 					}
 				
 				// Save frame metadata for video generation
+				// Include load complete time for timer overlay
 				const frameMetadata = {
 					frameCount: frames.length,
 					totalDuration,
+					loadCompleteTime: loadCompleteTime || totalDuration,
 					actualFps: parseFloat(actualFps as string),
 					format: 'jpeg',
 					resolution: { width: 1280, height: 720 },
@@ -261,82 +412,51 @@ export async function captureTest(
 			console.log('[Capture] Failed to collect basic metrics:', metricsError instanceof Error ? metricsError.message : String(metricsError));
 		}
 
-		// Get Web Vitals using buffered entries (works after page load)
-		let webVitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
+		// Get Web Vitals from pre-registered observers (set up before navigation)
+		let webVitals: any = { lcp: undefined, fcp: undefined, cls: 0, tbt: 0, inp: undefined, fid: undefined };
 		try {
 			webVitals = await page.evaluate(() => {
-				const vitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
+				// Read from observers set up before navigation
+				const vitals = (window as any).__webVitals || { 
+					lcp: undefined, fcp: undefined, cls: 0, tbt: 0, inp: undefined, fid: undefined 
+				};
 				
-				// Get FCP from paint entries (always available after paint)
-				try {
-					const paintEntries = (performance as any).getEntriesByType('paint');
-					const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
-					if (fcpEntry) vitals.fcp = fcpEntry.startTime;
-				} catch (e) {}
-				
-				// Get LCP from buffered entries
-				try {
-					const lcpEntries = (performance as any).getEntriesByType('largest-contentful-paint');
-					if (lcpEntries && lcpEntries.length > 0) {
-						vitals.lcp = lcpEntries[lcpEntries.length - 1].startTime;
-					}
-				} catch (e) {}
-				
-				// If LCP not available via getEntriesByType, try PerformanceObserver with buffered flag
-				if (vitals.lcp === undefined) {
+				// Fallback: try paint entries if FCP not captured by observer
+				if (vitals.fcp === undefined) {
 					try {
-						// Use buffered: true to get entries that already occurred
-						const lcpObserver = new (window as any).PerformanceObserver((list: any) => {
-							const entries = list.getEntries();
-							if (entries.length > 0) {
-								vitals.lcp = entries[entries.length - 1].startTime;
-							}
-						});
-						lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
-						// Give it a moment to process buffered entries
+						const paintEntries = (performance as any).getEntriesByType('paint');
+						const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
+						if (fcpEntry) vitals.fcp = fcpEntry.startTime;
 					} catch (e) {}
 				}
 				
-				// Get CLS from buffered layout-shift entries
-				try {
-					const layoutShiftEntries = (performance as any).getEntriesByType('layout-shift');
-					if (layoutShiftEntries && layoutShiftEntries.length > 0) {
-						let clsValue = 0;
-						layoutShiftEntries.forEach((entry: any) => {
-							if (!entry.hadRecentInput) {
-								clsValue += entry.value;
-							}
-						});
-						vitals.cls = clsValue;
-					}
-				} catch (e) {}
-				
-				// If CLS not available via getEntriesByType, try PerformanceObserver with buffered flag
-				if (vitals.cls === 0) {
-					try {
-						const clsObserver = new (window as any).PerformanceObserver((list: any) => {
-							let clsValue = 0;
-							list.getEntries().forEach((entry: any) => {
-								if (!entry.hadRecentInput) {
-									clsValue += entry.value;
-								}
-							});
-							vitals.cls = clsValue;
-						});
-						clsObserver.observe({ type: 'layout-shift', buffered: true });
-					} catch (e) {}
-				}
-				
-				// Fallback: if LCP still undefined, use loadEvent or domContentLoaded as approximation
+				// Fallback for LCP: if still undefined, use a sensible approximation
+				// but ensure it's never less than FCP
 				if (vitals.lcp === undefined) {
 					const navEntry = (performance as any).getEntriesByType('navigation')[0];
 					if (navEntry) {
-						// Use domContentLoaded as a rough LCP approximation
-						vitals.lcp = navEntry.domContentLoadedEventEnd || navEntry.loadEventEnd;
+						// Use loadEventEnd as fallback (more accurate than domContentLoaded for LCP)
+						vitals.lcp = navEntry.loadEventEnd || navEntry.domContentLoadedEventEnd;
 					}
 				}
 				
-				return vitals;
+				// Sanity check: LCP should never be less than FCP
+				if (vitals.lcp !== undefined && vitals.fcp !== undefined && vitals.lcp < vitals.fcp) {
+					// If LCP < FCP, use FCP as the minimum bound
+					vitals.lcp = vitals.fcp;
+				}
+				
+				return {
+					lcp: vitals.lcp,
+					lcpElement: vitals.lcpElement,
+					fcp: vitals.fcp,
+					cls: vitals.cls || 0,
+					tbt: vitals.tbt || 0,
+					longTaskCount: vitals.longTasks?.length || 0,
+					inp: vitals.inp,
+					fid: vitals.fid,
+					interactionCount: vitals.interactions?.length || 0,
+				};
 			});
 			console.log('[Capture] Web Vitals collected:', JSON.stringify(webVitals));
 		} catch (vitalsError) {
@@ -480,6 +600,18 @@ export async function captureTest(
 				else if (metrics.ttfb > 800) score -= 7;
 			}
 			
+			// TBT: Good < 200ms, Needs Improvement < 600ms, Poor >= 600ms
+			if (webVitals.tbt) {
+				if (webVitals.tbt > 600) score -= 15;
+				else if (webVitals.tbt > 200) score -= 7;
+			}
+			
+			// INP: Good < 200ms, Needs Improvement < 500ms, Poor >= 500ms
+			if (webVitals.inp) {
+				if (webVitals.inp > 500) score -= 10;
+				else if (webVitals.inp > 200) score -= 5;
+			}
+			
 			// Page size penalty (every 1MB over 2MB)
 			const sizeMB = networkInfo.totalBytes / (1024 * 1024);
 			if (sizeMB > 2) {
@@ -495,8 +627,9 @@ export async function captureTest(
 			lcp: webVitals.lcp,
 			fcp: webVitals.fcp || metrics.firstContentfulPaint,
 			cls: webVitals.cls,
-			tbt: 0, // Would need Long Tasks API
-			tti: metrics.domInteractive,
+			tbt: webVitals.tbt, // From Long Tasks observer
+			tti: metrics.domInteractive, // Approximation - true TTI requires more complex calculation
+			inp: webVitals.inp, // Interaction to Next Paint
 			
 			// Connection metrics
 			ttfb: metrics.ttfb,

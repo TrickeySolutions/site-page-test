@@ -2,26 +2,61 @@ import { Tenant } from './durable-objects/tenant';
 import { FFmpegContainer } from './durable-objects/ffmpeg-container';
 import { TestWorkflow } from './workflows/test-workflow';
 import type { TestConfig } from './types/test';
+import { TraceContext, Logger, MetricsRecorder, createObservability } from './observability';
 
 // Export Durable Objects and Workflows
 export { Tenant, FFmpegContainer, TestWorkflow };
 
 export default {
 	async fetch(request: Request, env: any, ctx: any): Promise<Response> {
+		const startTime = Date.now();
 		const url = new URL(request.url);
 		const path = url.pathname;
+		
+		// Create trace context from incoming request
+		const traceContext = TraceContext.fromRequest(request);
+		const { logger, metrics } = createObservability(env);
+		const log = logger.child({ traceContext });
 
-		// Serve frontend assets
-		if (path.startsWith('/frontend/') || path === '/' || path === '/dashboard' || path.startsWith('/test/')) {
-			return serveFrontend(path, request, env);
+		// API routes - handled by Worker
+		if (path.startsWith('/api/')) {
+			// WebSocket upgrades must be returned directly without wrapping
+			const isWebSocketUpgrade = request.headers.get('Upgrade') === 'websocket';
+			
+			const response = await handleTenantAPI(path, request, env, ctx, traceContext);
+			
+			// Don't wrap WebSocket responses - they have special handling
+			if (isWebSocketUpgrade) {
+				return response;
+			}
+			
+			// Record API metrics for non-WebSocket requests
+			const duration = Date.now() - startTime;
+			const tenantMatch = path.match(/^\/api\/tenant\/([^/]+)/);
+			metrics.recordApiRequest(request.method, path, response.status, duration, tenantMatch?.[1]);
+			
+			// Add trace headers to response
+			const headers = new Headers(response.headers);
+			headers.set('x-trace-id', traceContext.traceId);
+			headers.set('x-duration-ms', String(duration));
+			
+			return new Response(response.body, {
+				status: response.status,
+				statusText: response.statusText,
+				headers,
+			});
 		}
 
-		// API routes
-		if (path.startsWith('/api/tenant/')) {
-			return handleTenantAPI(path, request, env, ctx);
+		// Handle /test/[id] routes - serve the static test page
+		if (path.startsWith('/test/') && path !== '/test/') {
+			// Rewrite to /test/index.html but keep the original URL for client-side routing
+			const testPageRequest = new Request(new URL('/test/', request.url).toString(), request);
+			return env.ASSETS.fetch(testPageRequest);
 		}
 
-		return new Response('Not Found', { status: 404 });
+		// All other requests are served by static assets (Astro build in /public)
+		// Wrangler's assets config handles this automatically
+		return env.ASSETS.fetch(request);
 	},
 } as any;
 
@@ -30,8 +65,10 @@ async function handleTenantAPI(
 	request: Request,
 	env: any,
 	ctx: any,
+	traceContext?: TraceContext,
 ): Promise<Response> {
 	const url = new URL(request.url);
+	const { logger, metrics } = createObservability(env);
 	
 	// Extract tenant ID from path: /api/tenant/:tenant_id/...
 	const tenantMatch = path.match(/^\/api\/tenant\/([^/]+)/);
@@ -40,8 +77,17 @@ async function handleTenantAPI(
 	}
 
 	const tenantId = tenantMatch[1];
+	const log = logger.child({ tenantId, traceContext });
 	const tenantIdObj = env.TENANT.idFromName(tenantId);
 	const tenant = env.TENANT.get(tenantIdObj);
+
+	// WebSocket upgrade for real-time updates
+	if (path.endsWith('/ws') && request.headers.get('Upgrade') === 'websocket') {
+		// Forward WebSocket upgrade request to Tenant DO
+		return tenant.fetch('http://tenant/ws', {
+			headers: request.headers,
+		});
+	}
 
 	// Route to tenant DO
 	if (path.endsWith('/tests') && request.method === 'POST') {
@@ -97,10 +143,18 @@ async function handleTenantAPI(
 			r2_path: string; // Include r2_path to ensure consistent file paths
 		};
 
+		// Log test creation event
+		log.info('test.created', 'Test created', {
+			testId: testRecord.test_id,
+			url: testRecord.url,
+			r2Path: testRecord.r2_path,
+		});
+		metrics.recordTestEvent('created', tenantId, testRecord.test_id, testRecord.url);
+
 		// Use Cloudflare Workflows API for durable, long-running task execution
 		// This survives beyond the request context and won't timeout
 		try {
-			console.log('[POST /tests] Creating workflow for test:', testRecord.test_id, 'url:', testRecord.url, 'r2_path:', testRecord.r2_path);
+			log.info('workflow.step.started', 'Creating workflow', { testId: testRecord.test_id });
 			
 			// Create a workflow instance using the WORKFLOWS binding
 			// The workflow will run durably and survive request timeouts
@@ -115,10 +169,17 @@ async function handleTenantAPI(
 				},
 			});
 			
-			console.log('[POST /tests] Workflow created with ID:', workflowHandle.id);
+			log.info('workflow.step.completed', 'Workflow created', { 
+				testId: testRecord.test_id, 
+				workflowId: workflowHandle.id 
+			});
 		} catch (error) {
-			console.error('[POST /tests] Failed to create workflow:', error);
-			console.error('[POST /tests] Error message:', error instanceof Error ? error.message : String(error));
+			const errorMessage = error instanceof Error ? error.message : String(error);
+			log.error('workflow.step.failed', 'Failed to create workflow', {
+				testId: testRecord.test_id,
+				error: errorMessage,
+			});
+			metrics.recordTestEvent('failed', tenantId, testRecord.test_id, testRecord.url, { error: errorMessage });
 			
 			// Update test status to failed since workflow couldn't start
 			try {
@@ -127,11 +188,14 @@ async function handleTenantAPI(
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({
 						status: 'failed',
-						error: 'Failed to start workflow: ' + (error instanceof Error ? error.message : String(error)),
+						error: 'Failed to start workflow: ' + errorMessage,
 					}),
 				});
 			} catch (updateError) {
-				console.error('[POST /tests] Failed to update test status:', updateError);
+				log.error('test.failed', 'Failed to update test status', {
+					testId: testRecord.test_id,
+					error: updateError instanceof Error ? updateError.message : String(updateError),
+				});
 			}
 		}
 

@@ -1,0 +1,11 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import TestDetailWrapper from '../../components/TestDetailWrapper';
+import '../../styles/global.css';
+
+const tenantId = 'default-tenant';
+---
+
+<BaseLayout title="Test Details">
+  <TestDetailWrapper tenantId={tenantId} client:load />
+</BaseLayout>

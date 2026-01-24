@@ -1,0 +1,29 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import TestForm from '../components/TestForm';
+import TestList from '../components/TestList';
+import '../styles/global.css';
+
+const tenantId = 'default-tenant';
+---
+
+<BaseLayout title="Dashboard">
+  <div class="space-y-8">
+    <div class="flex items-center justify-between">
+      <div>
+        <h1 class="text-3xl font-bold text-gray-900">Dashboard</h1>
+        <p class="text-gray-500 mt-1">Run and monitor performance tests</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 class="text-xl font-semibold mb-4">New Test</h2>
+      <TestForm tenantId={tenantId} client:load />
+    </div>
+
+    <div class="card">
+      <h2 class="text-xl font-semibold mb-4">Recent Tests</h2>
+      <TestList tenantId={tenantId} initialTests={[]} client:load />
+    </div>
+  </div>
+</BaseLayout>

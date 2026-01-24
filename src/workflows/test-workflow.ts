@@ -1,6 +1,7 @@
 import { WorkflowEntrypoint, WorkflowStep } from 'cloudflare:workers';
-import type { TestRecord, MetricsSummary } from '../types/test';
+import type { TestRecord, MetricsSummary, WorkflowStep as ProgressStep } from '../types/test';
 import { captureTest } from '../workers/capture';
+import { Logger, MetricsRecorder } from '../observability';
 
 interface WorkflowInput {
 	tenantId: string;
@@ -12,30 +13,49 @@ interface WorkflowInput {
 
 export class TestWorkflow extends WorkflowEntrypoint {
 	async run(event: { payload: WorkflowInput }, step: WorkflowStep) {
-		console.log('[TestWorkflow] Workflow started, event:', JSON.stringify(event));
-		
 		const { tenantId, testId, url, config, r2Path } = event.payload;
-		const env = this.env;
-
-		console.log('[TestWorkflow] Parsed params - testId:', testId, 'url:', url, 'r2Path:', r2Path);
+		const env = this.env as any;
+		const workflowStartTime = Date.now();
+		
+		// Create logger and metrics for this workflow
+		const logger = new Logger({ tenantId, testId });
+		const metrics = new MetricsRecorder(env.METRICS);
+		
+		logger.info('test.started', 'Workflow started', { url, r2Path });
+		metrics.recordTestEvent('started', tenantId, testId, url);
 
 		try {
-			// Step 1: Update status to processing
+			// Step 1: Update status to processing, launching browser
 			await step.do('update-status-processing', async () => {
 				console.log('[TestWorkflow] Step 1: Updating status to processing');
-				await updateTestStatus(env, tenantId, testId, 'processing');
+				await updateTestProgress(env, tenantId, testId, 'processing', 'launching_browser', 10);
 			});
 
-			// Step 2: Call Capture Worker
+			// Step 2: Update progress to navigating
+			await step.do('update-progress-navigating', async () => {
+				await updateTestProgress(env, tenantId, testId, 'processing', 'navigating', 20);
+			});
+
+			// Step 3: Call Capture Worker (this does the heavy lifting)
 			const captureResult = await step.do('capture-test', async () => {
-				console.log('[TestWorkflow] Step 2: Starting capture for URL:', url);
+				console.log('[TestWorkflow] Step 3: Starting capture for URL:', url);
+				// Update to capturing metrics
+				await updateTestProgress(env, tenantId, testId, 'processing', 'capturing_metrics', 40);
+				
 				return await captureTestWithRetry({
 					tenantId,
 					testId,
 					url,
 					config,
-					r2Path, // Pass r2Path to ensure files are stored in correct location
+					r2Path,
 				}, env);
+			});
+
+			// Step 4: Update progress to uploading
+			await step.do('update-progress-uploading', async () => {
+				if (captureResult.success) {
+					await updateTestProgress(env, tenantId, testId, 'processing', 'uploading_artifacts', 70);
+				}
 			});
 
 			console.log('[TestWorkflow] Capture result:', JSON.stringify(captureResult));
@@ -48,9 +68,41 @@ export class TestWorkflow extends WorkflowEntrypoint {
 				return { success: false, error: captureResult.error };
 			}
 
-			// Step 3: Update D1 global index
+			// Step 5: Generate video from captured frames
+			await step.do('generate-video', async () => {
+				console.log('[TestWorkflow] Step 5: Generating video');
+				await updateTestProgress(env, tenantId, testId, 'processing', 'processing_video', 80);
+				
+				try {
+					const containerId = env.FFMPEG_CONTAINER.idFromName('ffmpeg-processor');
+					const container = env.FFMPEG_CONTAINER.get(containerId);
+					
+					const videoResponse = await container.fetch('http://container/process-video', {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({
+							tenantId,
+							testId,
+							r2Path,
+						}),
+					});
+					
+					if (videoResponse.ok) {
+						const result = await videoResponse.json() as any;
+						console.log('[TestWorkflow] Video generation result:', result.message);
+					} else {
+						console.log('[TestWorkflow] Video generation failed (non-blocking):', await videoResponse.text());
+					}
+				} catch (videoError) {
+					// Video generation failure shouldn't fail the test
+					console.log('[TestWorkflow] Video generation error (non-blocking):', videoError);
+				}
+			});
+
+			// Step 6: Update D1 global index
 			await step.do('update-d1-index', async () => {
-				console.log('[TestWorkflow] Step 3: Updating D1 index');
+				console.log('[TestWorkflow] Step 6: Updating D1 index');
+				await updateTestProgress(env, tenantId, testId, 'processing', 'finalizing', 90);
 				await updateD1Index(env, {
 					test_id: testId,
 					tenant_id: tenantId,
@@ -61,20 +113,46 @@ export class TestWorkflow extends WorkflowEntrypoint {
 				});
 			});
 
-			// Step 4: Finalize test in DO
+			// Step 7: Finalize test in DO
 			await step.do('finalize-test', async () => {
-				console.log('[TestWorkflow] Step 4: Finalizing test');
+				logger.info('workflow.step.started', 'Finalizing test');
 				await updateTestStatus(env, tenantId, testId, 'complete', captureResult.metrics);
 			});
 
-			console.log('[TestWorkflow] Workflow completed successfully');
+			const totalDuration = Date.now() - workflowStartTime;
+			logger.info('test.completed', 'Workflow completed successfully', {
+				duration_ms: totalDuration,
+				score: captureResult.metrics?.scores?.performance,
+				lcp: captureResult.metrics?.lcp,
+				fcp: captureResult.metrics?.fcp,
+				cls: captureResult.metrics?.cls,
+			});
+			metrics.recordTestEvent('completed', tenantId, testId, url, {
+				duration_ms: totalDuration,
+				score: captureResult.metrics?.scores?.performance,
+				lcp: captureResult.metrics?.lcp,
+				fcp: captureResult.metrics?.fcp,
+				cls: captureResult.metrics?.cls,
+				ttfb: captureResult.metrics?.ttfb,
+			});
+			
 			return {
 				success: true,
 				metrics: captureResult.metrics,
 			};
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-			console.error('[TestWorkflow] Error:', errorMessage);
+			const totalDuration = Date.now() - workflowStartTime;
+			
+			logger.error('test.failed', 'Workflow failed', {
+				error: errorMessage,
+				duration_ms: totalDuration,
+			});
+			metrics.recordTestEvent('failed', tenantId, testId, url, {
+				duration_ms: totalDuration,
+				error: errorMessage,
+			});
+			
 			await step.do('handle-error', async () => {
 				await updateTestStatus(env, tenantId, testId, 'failed', undefined, errorMessage);
 			});
@@ -206,6 +284,24 @@ async function updateTestStatus(
 		method: 'PUT',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(updateData),
+	});
+}
+
+async function updateTestProgress(
+	env: any,
+	tenantId: string,
+	testId: string,
+	status: TestRecord['status'],
+	progress_step: ProgressStep,
+	progress_percent: number,
+): Promise<void> {
+	const tenantIdObj = env.TENANT.idFromName(tenantId);
+	const tenant = env.TENANT.get(tenantIdObj);
+	
+	await tenant.fetch(`http://tenant/tests/${testId}`, {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ status, progress_step, progress_percent }),
 	});
 }
 

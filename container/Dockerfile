@@ -1,7 +1,7 @@
 FROM node:alpine
 
-# Install FFmpeg
-RUN sed -i 's|https://|http://|g' /etc/apk/repositories && apk update && apk add --no-cache ffmpeg
+# Install FFmpeg and fonts for text overlay
+RUN sed -i 's|https://|http://|g' /etc/apk/repositories && apk update && apk add --no-cache ffmpeg ttf-dejavu fontconfig
 
 WORKDIR /app
 
