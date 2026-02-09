@@ -554,7 +554,14 @@ export async function captureTest(
 		}
 
 		// Build a simple HAR file manually (chrome-har doesn't work in Workers)
-		const har = JSON.stringify(buildSimpleHar(networkEvents, url), null, 2);
+		const pageTimingsForHar = {
+			domInteractive: metrics.domInteractive,
+			domContentLoaded: metrics.domContentLoaded,
+			loadEvent: metrics.loadEvent,
+			firstPaint: metrics.firstPaint,
+			firstContentfulPaint: metrics.firstContentfulPaint,
+		};
+		const har = JSON.stringify(buildSimpleHar(networkEvents, url, pageTimingsForHar), null, 2);
 
 		// Upload HAR to R2
 		await env.TEST_ARTIFACTS.put(`${r2Path}/network.har`, har, {
@@ -698,60 +705,174 @@ export async function captureTest(
 	}
 }
 
-// Build a simple HAR structure from CDP network events
-function buildSimpleHar(networkEvents: any[], pageUrl: string) {
+// Normalize protocol string from CDP to HAR format
+function normalizeProtocol(protocol: string | undefined): string {
+	if (!protocol) return 'unknown';
+	// CDP returns lowercase like "h2", "h3", "http/1.1", "http/1.0"
+	const p = protocol.toLowerCase();
+	if (p === 'h2' || p === 'http/2' || p === 'http/2.0') return 'HTTP/2';
+	if (p === 'h3' || p === 'http/3') return 'HTTP/3';
+	if (p === 'http/1.1' || p === 'http/1.0') return p.toUpperCase();
+	if (p === 'spdy') return 'SPDY';
+	return protocol; // Return as-is if unknown
+}
+
+// Build a comprehensive HAR structure from CDP network events with detailed timings
+function buildSimpleHar(networkEvents: any[], pageUrl: string, pageTimings?: { domInteractive?: number; domContentLoaded?: number; loadEvent?: number; firstPaint?: number; firstContentfulPaint?: number }) {
 	const requests = new Map<string, any>();
 	const responses = new Map<string, any>();
+	const loadingFinished = new Map<string, any>();
+	const loadingFailed = new Map<string, any>();
+	
+	// Find the earliest timestamp to use as baseline
+	let baseTimestamp = Infinity;
 	
 	// Process events
 	for (const event of networkEvents) {
 		if (event.method === 'Network.requestWillBeSent') {
 			requests.set(event.params.requestId, event.params);
+			if (event.params.timestamp < baseTimestamp) {
+				baseTimestamp = event.params.timestamp;
+			}
 		} else if (event.method === 'Network.responseReceived') {
 			responses.set(event.params.requestId, event.params);
+		} else if (event.method === 'Network.loadingFinished') {
+			loadingFinished.set(event.params.requestId, event.params);
+		} else if (event.method === 'Network.loadingFailed') {
+			loadingFailed.set(event.params.requestId, event.params);
 		}
 	}
 	
-	// Build entries
+	// Build entries with detailed timing
 	const entries: any[] = [];
 	for (const [requestId, request] of requests) {
 		const response = responses.get(requestId);
+		const finished = loadingFinished.get(requestId);
+		const failed = loadingFailed.get(requestId);
+		
+		// Calculate relative start time from page load start
+		const startTime = (request.timestamp - baseTimestamp) * 1000;
+		
+		// Extract detailed timing from response if available
+		const timing = response?.response?.timing;
+		let timings: any;
+		let totalTime = 0;
+		
+		if (timing) {
+			// CDP timing values are in milliseconds relative to requestTime
+			const blocked = timing.dnsStart > 0 ? timing.dnsStart : (timing.connectStart > 0 ? timing.connectStart : 0);
+			const dns = timing.dnsEnd > 0 && timing.dnsStart > 0 ? timing.dnsEnd - timing.dnsStart : 0;
+			const connect = timing.connectEnd > 0 && timing.connectStart > 0 ? timing.connectEnd - timing.connectStart : 0;
+			const ssl = timing.sslEnd > 0 && timing.sslStart > 0 ? timing.sslEnd - timing.sslStart : 0;
+			const send = timing.sendEnd > 0 && timing.sendStart > 0 ? timing.sendEnd - timing.sendStart : 0;
+			const wait = timing.receiveHeadersEnd > 0 && timing.sendEnd > 0 ? timing.receiveHeadersEnd - timing.sendEnd : 0;
+			
+			// Calculate receive time from response received to loading finished
+			let receive = 0;
+			if (finished) {
+				receive = (finished.timestamp - response.timestamp) * 1000;
+			}
+			
+			timings = {
+				blocked: Math.max(0, blocked),
+				dns: Math.max(0, dns),
+				connect: Math.max(0, connect - ssl), // connect time minus SSL
+				ssl: Math.max(0, ssl),
+				send: Math.max(0, send),
+				wait: Math.max(0, wait),
+				receive: Math.max(0, receive),
+			};
+			
+			totalTime = timings.blocked + timings.dns + timings.connect + timings.ssl + timings.send + timings.wait + timings.receive;
+		} else {
+			// Fallback to simple timing
+			const responseTime = response ? (response.timestamp - request.timestamp) * 1000 : 0;
+			const receiveTime = finished ? (finished.timestamp - (response?.timestamp || request.timestamp)) * 1000 : 0;
+			
+			timings = {
+				blocked: 0,
+				dns: 0,
+				connect: 0,
+				ssl: 0,
+				send: 0,
+				wait: Math.max(0, responseTime),
+				receive: Math.max(0, receiveTime),
+			};
+			totalTime = timings.wait + timings.receive;
+		}
+		
+		// Determine resource type from mimeType
+		const mimeType = response?.response?.mimeType || request.type || 'other';
+		let resourceType = 'other';
+		if (mimeType.includes('html')) resourceType = 'document';
+		else if (mimeType.includes('javascript') || mimeType.includes('ecmascript')) resourceType = 'script';
+		else if (mimeType.includes('css')) resourceType = 'stylesheet';
+		else if (mimeType.includes('image')) resourceType = 'image';
+		else if (mimeType.includes('font') || mimeType.includes('woff')) resourceType = 'font';
+		else if (mimeType.includes('json')) resourceType = 'xhr';
+		else if (mimeType.includes('xml')) resourceType = 'xhr';
+		
+		// Parse URL for query string
+		let queryString: any[] = [];
+		try {
+			const urlObj = new URL(request.request?.url || '');
+			queryString = Array.from(urlObj.searchParams.entries()).map(([name, value]) => ({ name, value }));
+		} catch (e) {
+			// Invalid URL, skip query string parsing
+		}
 		
 		entries.push({
 			startedDateTime: new Date(request.wallTime * 1000).toISOString(),
-			time: response ? (response.timestamp - request.timestamp) * 1000 : 0,
+			time: totalTime,
+			_startTime: startTime, // Custom field: ms from page start
+			_resourceType: resourceType, // Custom field for visualization
+			_priority: request.request?.initialPriority || 'Medium',
+			_initiator: request.initiator?.type || 'other',
+			_failed: !!failed,
+			_failedReason: failed?.errorText,
 			request: {
 				method: request.request?.method || 'GET',
 				url: request.request?.url || '',
-				httpVersion: 'HTTP/1.1',
+				httpVersion: normalizeProtocol(response?.response?.protocol),
 				headers: Object.entries(request.request?.headers || {}).map(([name, value]) => ({ name, value })),
-				queryString: [],
+				queryString,
 				cookies: [],
 				headersSize: -1,
 				bodySize: request.request?.postDataEntries?.[0]?.bytes?.length || 0,
+				postData: request.request?.postData ? {
+					mimeType: request.request?.headers?.['Content-Type'] || 'application/x-www-form-urlencoded',
+					text: request.request?.postData,
+				} : undefined,
 			},
 			response: {
-				status: response?.response?.status || 0,
-				statusText: response?.response?.statusText || '',
-				httpVersion: response?.response?.protocol || 'HTTP/1.1',
+				status: response?.response?.status || (failed ? 0 : 0),
+				statusText: response?.response?.statusText || (failed ? failed.errorText : ''),
+				httpVersion: normalizeProtocol(response?.response?.protocol),
 				headers: Object.entries(response?.response?.headers || {}).map(([name, value]) => ({ name, value })),
 				cookies: [],
 				content: {
-					size: response?.response?.encodedDataLength || 0,
+					size: finished?.encodedDataLength || response?.response?.encodedDataLength || 0,
+					compression: 0,
 					mimeType: response?.response?.mimeType || 'application/octet-stream',
 				},
-				redirectURL: '',
-				headersSize: -1,
-				bodySize: response?.response?.encodedDataLength || 0,
+				redirectURL: response?.response?.headers?.location || '',
+				headersSize: response?.response?.headersText?.length || -1,
+				bodySize: finished?.encodedDataLength || response?.response?.encodedDataLength || 0,
+				_transferSize: finished?.encodedDataLength || 0,
 			},
 			cache: {},
-			timings: {
-				send: 0,
-				wait: response ? (response.timestamp - request.timestamp) * 1000 : 0,
-				receive: 0,
-			},
+			timings,
+			serverIPAddress: response?.response?.remoteIPAddress,
+			connection: response?.response?.connectionId?.toString(),
 		});
 	}
+	
+	// Sort entries by start time
+	entries.sort((a, b) => a._startTime - b._startTime);
+	
+	// Calculate page end time
+	const lastEntry = entries[entries.length - 1];
+	const pageEndTime = lastEntry ? lastEntry._startTime + lastEntry.time : 0;
 	
 	return {
 		log: {
@@ -765,8 +886,11 @@ function buildSimpleHar(networkEvents: any[], pageUrl: string) {
 				id: 'page_1',
 				title: pageUrl,
 				pageTimings: {
-					onContentLoad: -1,
-					onLoad: -1,
+					onContentLoad: pageTimings?.domContentLoaded ?? -1,
+					onLoad: pageTimings?.loadEvent ?? -1,
+					_domInteractive: pageTimings?.domInteractive ?? -1,
+					_firstPaint: pageTimings?.firstPaint ?? -1,
+					_firstContentfulPaint: pageTimings?.firstContentfulPaint ?? -1,
 				},
 			}],
 			entries,

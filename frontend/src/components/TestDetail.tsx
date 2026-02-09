@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import MetricsCards from './MetricsCards';
+import HarViewer from './HarViewer';
+import VisualProgress from './VisualProgress';
 
 interface TestRecord {
   test_id: string;
@@ -341,6 +343,15 @@ export default function TestDetail({ testId, tenantId }: TestDetailProps) {
             </div>
           </div>
 
+          {/* Visual Progress Chart */}
+          <div className="card">
+            <VisualProgress 
+              testId={test.test_id} 
+              tenantId={tenantId} 
+              metrics={test.metrics_summary}
+            />
+          </div>
+
           <div className="card">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-xl font-semibold">Network Waterfall</h2>
@@ -355,9 +366,7 @@ export default function TestDetail({ testId, tenantId }: TestDetailProps) {
                 Download HAR
               </a>
             </div>
-            <div className="bg-gray-50 rounded-lg p-4 min-h-[200px]">
-              <p className="text-gray-500 text-center py-8">HAR waterfall visualization coming soon</p>
-            </div>
+            <HarViewer testId={test.test_id} tenantId={tenantId} />
           </div>
         </>
       )}

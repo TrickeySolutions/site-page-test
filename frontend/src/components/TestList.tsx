@@ -35,7 +35,9 @@ interface TestRecord {
     fcp?: number;
     cls?: number;
     ttfb?: number;
-    score?: number;
+    scores?: {
+      performance?: number;
+    };
   };
 }
 
@@ -320,7 +322,7 @@ export default function TestList({ tenantId, initialTests }: TestListProps) {
                   />
                 </td>
                 <td className="px-4 py-4">
-                  <ScoreBadge score={test.metrics_summary?.score} />
+                  <ScoreBadge score={test.metrics_summary?.scores?.performance} />
                 </td>
                 <td className="px-4 py-4 text-sm">
                   <MetricValue value={test.metrics_summary?.lcp} unit="ms" good={2500} bad={4000} />
