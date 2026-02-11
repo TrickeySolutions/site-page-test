@@ -243,6 +243,53 @@ async function handleTenantAPI(
 		});
 	}
 
+	// Console logs endpoint
+	const consoleMatch = path.match(/\/tests\/([^/]+)\/console$/);
+	if (consoleMatch && request.method === 'GET') {
+		const testId = consoleMatch[1];
+		
+		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
+		if (!testResponse.ok) return testResponse;
+
+		const test = await testResponse.json() as { r2_path: string };
+		const consoleKey = `${test.r2_path}/console.json`;
+
+		const consoleObject = await env.TEST_ARTIFACTS.get(consoleKey);
+		if (!consoleObject) {
+			// Return empty array if no console logs were captured
+			return new Response('[]', {
+				headers: { 'Content-Type': 'application/json' },
+			});
+		}
+
+		return new Response(consoleObject.body, {
+			headers: { 'Content-Type': 'application/json' },
+		});
+	}
+
+	// Vitals details endpoint
+	const vitalsMatch = path.match(/\/tests\/([^/]+)\/vitals-details$/);
+	if (vitalsMatch && request.method === 'GET') {
+		const testId = vitalsMatch[1];
+		
+		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
+		if (!testResponse.ok) return testResponse;
+
+		const test = await testResponse.json() as { r2_path: string };
+		const vitalsKey = `${test.r2_path}/vitals-details.json`;
+
+		const vitalsObject = await env.TEST_ARTIFACTS.get(vitalsKey);
+		if (!vitalsObject) {
+			return new Response('{}', {
+				headers: { 'Content-Type': 'application/json' },
+			});
+		}
+
+		return new Response(vitalsObject.body, {
+			headers: { 'Content-Type': 'application/json' },
+		});
+	}
+
 	// Screenshot endpoint
 	const screenshotMatch = path.match(/\/tests\/([^/]+)\/screenshot$/);
 	if (screenshotMatch && request.method === 'GET') {

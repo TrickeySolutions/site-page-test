@@ -52,6 +52,10 @@ export async function captureTest(
 
 		// Collect network events for HAR
 		const networkEvents: any[] = [];
+		
+		// Collect console logs from the page
+		const consoleLogs: { level: string; text: string; timestamp: number; source?: string; url?: string; line?: number }[] = [];
+		const consoleStartTime = Date.now();
 		cdp.on('Network.requestWillBeSent', (event: any) => {
 			networkEvents.push({ method: 'Network.requestWillBeSent', params: event });
 		});
@@ -65,10 +69,50 @@ export async function captureTest(
 			networkEvents.push({ method: 'Network.loadingFailed', params: event });
 		});
 
-		// Enable network and performance domains
+		// Enable network, performance, and runtime domains
 		await cdp.send('Network.enable');
 		await cdp.send('Performance.enable');
 		await cdp.send('Page.enable');
+		await cdp.send('Runtime.enable');
+		await cdp.send('Log.enable');
+		
+		// Listen for console messages
+		cdp.on('Runtime.consoleAPICalled', (event: any) => {
+			const args = event.args?.map((arg: any) => arg.value || arg.description || String(arg.type)).join(' ') || '';
+			consoleLogs.push({
+				level: event.type || 'log',
+				text: args,
+				timestamp: Date.now() - consoleStartTime,
+				source: 'console',
+			});
+		});
+		
+		// Listen for JavaScript exceptions
+		cdp.on('Runtime.exceptionThrown', (event: any) => {
+			const exception = event.exceptionDetails;
+			consoleLogs.push({
+				level: 'error',
+				text: exception?.text || exception?.exception?.description || 'Unknown error',
+				timestamp: Date.now() - consoleStartTime,
+				source: 'exception',
+				url: exception?.url,
+				line: exception?.lineNumber,
+			});
+		});
+		
+		// Listen for browser log entries
+		cdp.on('Log.entryAdded', (event: any) => {
+			const entry = event.entry;
+			consoleLogs.push({
+				level: entry.level || 'info',
+				text: entry.text || '',
+				timestamp: Date.now() - consoleStartTime,
+				source: entry.source || 'browser',
+				url: entry.url,
+				line: entry.lineNumber,
+			});
+		});
+		console.log('[Capture] Console log collection enabled');
 
 		// ============================================================
 		// HIGH-FPS VIDEO CAPTURE using CDP Screencast
@@ -149,14 +193,24 @@ export async function captureTest(
 				fid: undefined,
 			};
 
-			// LCP Observer - captures the largest contentful paint
+			// LCP Observer - captures the largest contentful paint with element details
 			try {
 				const lcpObserver = new PerformanceObserver((list) => {
 					const entries = list.getEntries();
 					if (entries.length > 0) {
 						const lastEntry = entries[entries.length - 1] as any;
 						(window as any).__webVitals.lcp = lastEntry.startTime;
-						(window as any).__webVitals.lcpElement = lastEntry.element?.tagName || 'unknown';
+						const el = lastEntry.element;
+						(window as any).__webVitals.lcpDetails = {
+							element: el?.tagName || 'unknown',
+							id: el?.id || undefined,
+							className: el?.className || undefined,
+							url: lastEntry.url || el?.src || el?.currentSrc || undefined,
+							size: lastEntry.size || 0,
+							loadTime: lastEntry.loadTime || 0,
+							renderTime: lastEntry.renderTime || 0,
+							startTime: lastEntry.startTime,
+						};
 					}
 				});
 				lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
@@ -178,15 +232,28 @@ export async function captureTest(
 				console.log('Paint observer not supported');
 			}
 
-			// CLS Observer - accumulates layout shift scores
+			// CLS Observer - accumulates layout shift scores with source details
 			try {
 				const clsObserver = new PerformanceObserver((list) => {
 					for (const entry of list.getEntries() as any[]) {
 						if (!entry.hadRecentInput) {
 							(window as any).__webVitals.cls += entry.value;
+							// Get shifted element info
+							const sources = entry.sources?.map((s: any) => ({
+								node: s.node?.tagName || 'unknown',
+								previousRect: s.previousRect ? {
+									x: s.previousRect.x, y: s.previousRect.y,
+									width: s.previousRect.width, height: s.previousRect.height
+								} : null,
+								currentRect: s.currentRect ? {
+									x: s.currentRect.x, y: s.currentRect.y,
+									width: s.currentRect.width, height: s.currentRect.height
+								} : null,
+							})) || [];
 							(window as any).__webVitals.clsEntries.push({
 								value: entry.value,
 								startTime: entry.startTime,
+								sources,
 							});
 						}
 					}
@@ -448,13 +515,16 @@ export async function captureTest(
 				
 				return {
 					lcp: vitals.lcp,
-					lcpElement: vitals.lcpElement,
+					lcpDetails: vitals.lcpDetails,
 					fcp: vitals.fcp,
 					cls: vitals.cls || 0,
+					clsEntries: vitals.clsEntries || [],
 					tbt: vitals.tbt || 0,
+					longTasks: vitals.longTasks || [],
 					longTaskCount: vitals.longTasks?.length || 0,
 					inp: vitals.inp,
 					fid: vitals.fid,
+					interactions: vitals.interactions || [],
 					interactionCount: vitals.interactions?.length || 0,
 				};
 			});
@@ -570,6 +640,32 @@ export async function captureTest(
 			},
 		});
 		console.log('[Capture] HAR uploaded to:', `${r2Path}/network.har`);
+
+		// Upload console logs to R2
+		if (consoleLogs.length > 0) {
+			await env.TEST_ARTIFACTS.put(`${r2Path}/console.json`, JSON.stringify(consoleLogs, null, 2), {
+				httpMetadata: { contentType: 'application/json' },
+			});
+			console.log(`[Capture] Console logs saved: ${consoleLogs.length} entries`);
+		}
+
+		// Save detailed web vitals data for frontend drill-down
+		const webVitalsDetails = {
+			lcp: webVitals.lcp,
+			lcpDetails: webVitals.lcpDetails,
+			fcp: webVitals.fcp,
+			cls: webVitals.cls,
+			clsEntries: webVitals.clsEntries,
+			tbt: webVitals.tbt,
+			longTasks: webVitals.longTasks,
+			inp: webVitals.inp,
+			fid: webVitals.fid,
+			interactions: webVitals.interactions,
+		};
+		await env.TEST_ARTIFACTS.put(`${r2Path}/vitals-details.json`, JSON.stringify(webVitalsDetails, null, 2), {
+			httpMetadata: { contentType: 'application/json' },
+		});
+		console.log('[Capture] Web Vitals details saved');
 
 		// Calculate Speed Index approximation (based on visual progress)
 		// Simple approximation: average of FCP and LCP
@@ -827,7 +923,13 @@ function buildSimpleHar(networkEvents: any[], pageUrl: string, pageTimings?: { d
 			_startTime: startTime, // Custom field: ms from page start
 			_resourceType: resourceType, // Custom field for visualization
 			_priority: request.request?.initialPriority || 'Medium',
-			_initiator: request.initiator?.type || 'other',
+			_initiator: {
+				type: request.initiator?.type || 'other',
+				url: request.initiator?.url || null,
+				lineNumber: request.initiator?.lineNumber,
+				columnNumber: request.initiator?.columnNumber,
+			},
+			_initiatorUrl: request.initiator?.url || (request.initiator?.stack?.callFrames?.[0]?.url) || null,
 			_failed: !!failed,
 			_failedReason: failed?.errorText,
 			request: {
