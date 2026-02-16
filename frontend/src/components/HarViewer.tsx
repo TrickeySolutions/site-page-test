@@ -53,9 +53,11 @@ interface HarLog {
       _domInteractive?: number;
       _firstPaint?: number;
       _firstContentfulPaint?: number;
+      _largestContentfulPaint?: number;
     };
   }>;
   entries: HarEntry[];
+  _bandwidth?: Array<{ time: number; bytesIn: number }>;
 }
 
 interface HarData {
@@ -132,6 +134,78 @@ function getUrlDomain(url: string): string {
   } catch {
     return '';
   }
+}
+
+// Helper to get cache info from response headers
+function getCacheInfo(headers: Array<{ name: string; value: string }>): { 
+  cacheable: boolean; 
+  cacheControl?: string;
+  cfCacheStatus?: string;
+  maxAge?: number;
+} {
+  const cacheControlHeader = headers.find(h => h.name.toLowerCase() === 'cache-control');
+  const cfCacheHeader = headers.find(h => h.name.toLowerCase() === 'cf-cache-status');
+  
+  const cacheControl = cacheControlHeader?.value || '';
+  const cfCacheStatus = cfCacheHeader?.value;
+  
+  // Parse max-age
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAge = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) : undefined;
+  
+  // Determine if cacheable
+  const isNoStore = /no-store/i.test(cacheControl);
+  const isNoCache = /no-cache/i.test(cacheControl) && !cacheControl.includes('max-age');
+  const isPrivate = /private/i.test(cacheControl);
+  const cacheable = !isNoStore && !isNoCache && (maxAge !== undefined && maxAge > 0);
+  
+  return {
+    cacheable,
+    cacheControl: cacheControl || undefined,
+    cfCacheStatus,
+    maxAge,
+  };
+}
+
+// Check if response is from Cloudflare
+function isCloudflare(headers: Array<{ name: string; value: string }>): boolean {
+  const serverHeader = headers.find(h => h.name.toLowerCase() === 'server');
+  return serverHeader?.value?.toLowerCase().includes('cloudflare') || false;
+}
+
+// Parse Link header to extract preload/prefetch hints
+function parseLinkHeader(linkHeader: string, baseUrl: string): Map<string, { type: 'preload' | 'prefetch' | 'preconnect'; as?: string }> {
+  const hints = new Map<string, { type: 'preload' | 'prefetch' | 'preconnect'; as?: string }>();
+  
+  // Split by comma, but be careful of commas inside angle brackets
+  const links = linkHeader.split(/,(?=\s*<)/);
+  
+  for (const link of links) {
+    // Extract URL from <url>
+    const urlMatch = link.match(/<([^>]+)>/);
+    if (!urlMatch) continue;
+    
+    let url = urlMatch[1];
+    
+    // Extract rel type
+    const relMatch = link.match(/rel\s*=\s*["']?(\w+)["']?/i);
+    const rel = relMatch?.[1]?.toLowerCase();
+    
+    if (rel === 'preload' || rel === 'prefetch' || rel === 'preconnect') {
+      // Resolve relative URLs
+      try {
+        url = new URL(url, baseUrl).href;
+      } catch {
+        // Keep as-is if URL parsing fails
+      }
+      
+      // Extract 'as' attribute for preload
+      const asMatch = link.match(/as\s*=\s*["']?(\w+)["']?/i);
+      hints.set(url, { type: rel as 'preload' | 'prefetch' | 'preconnect', as: asMatch?.[1] });
+    }
+  }
+  
+  return hints;
 }
 
 // Request Detail Panel Component
@@ -308,12 +382,14 @@ function WaterfallRow({
   maxTime,
   isSelected,
   onSelect,
+  preloadInfo,
 }: {
   entry: HarEntry;
   index: number;
   maxTime: number;
   isSelected: boolean;
   onSelect: () => void;
+  preloadInfo?: { type: 'preload' | 'prefetch' | 'preconnect' | 'early-hints'; as?: string } | null;
 }) {
   const resourceColor = RESOURCE_COLORS[entry._resourceType] || RESOURCE_COLORS.other;
   const startPercent = (entry._startTime / maxTime) * 100;
@@ -368,6 +444,64 @@ function WaterfallRow({
           <span className="text-xs text-gray-200 truncate" title={entry.request.url}>
             {getUrlFilename(entry.request.url)}
           </span>
+          {/* Preload/Prefetch badge */}
+          {preloadInfo && (
+            <span
+              className={`flex-shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded ${
+                preloadInfo.type === 'early-hints'
+                  ? 'bg-purple-900/70 text-purple-300'
+                  : preloadInfo.type === 'preload'
+                  ? 'bg-blue-900/70 text-blue-300'
+                  : preloadInfo.type === 'prefetch'
+                  ? 'bg-cyan-900/70 text-cyan-300'
+                  : 'bg-green-900/70 text-green-300'
+              }`}
+              title={`${preloadInfo.type}${preloadInfo.as ? ` as ${preloadInfo.as}` : ''}`}
+            >
+              {preloadInfo.type === 'early-hints' ? '103' : preloadInfo.type}
+            </span>
+          )}
+          {/* Cloudflare badge */}
+          {isCloudflare(entry.response.headers) && (
+            <span
+              className="flex-shrink-0 text-cf-orange"
+              title="Served by Cloudflare"
+            >
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.2678-.2246-.2767-.5765-.4198-.9708-.4198H6.1504c-.0654 0-.1088-.0436-.1196-.0981-.0109-.0545.0109-.1199.0545-.1526.4414-.3507.9817-.5765 1.5655-.6419.2659-.0326.4524-.2442.4543-.5765l.0218-.361c.0108-.2196.0871-.4306.2659-.5765.3726-.3182.8707-.5112 1.4327-.5112.3507 0 .6797.0763.9708.2009.2805.1199.4959.2985.6288.5112.1308.2037.2768.2659.5111.2551.2223-.0109.5002-.0218.8073-.0218.8073 0 1.5329.2877 2.0722.7509.5394.4633.8725 1.0908.9163 1.8073.0327.5111.3398.9708.8073 1.2025.4675.2317.8073.4523 1.0362.674.2289.2196.3289.4633.2731.8073-.0327.2009-.1963.361-.4088.361H5.7742c-.2224 0-.4088-.1818-.4088-.4088v-.0545c0-1.3854.6854-2.6217 1.7437-3.3776.1963-.1417.2509-.4088.1308-.6179-.1199-.2092-.3944-.2768-.6054-.1635-1.4 .7622-2.3273 2.2385-2.3273 3.8958v.3181c0 .6723.5438 1.2161 1.2161 1.2161h13.0823c.5983 0 1.1095-.4306 1.2053-1.0253.1199-.7622-.1308-1.4981-.6702-2.0158-.2877-.2768-.6288-.5002-.9926-.674z"/>
+                <path d="M19.7596 13.5188c-.0545-.0109-.1199.0109-.1526.0545l-.4196.5765c-.4414.6071-1.0145 1.0145-1.6761 1.1888-.1635.0436-.2877.1853-.2877.3616v.3398c0 .1963-.1635.3507-.3616.3398-.5002-.0218-1.0798-.0981-1.5764-.3289-.4959-.2309-.9273-.5874-1.152-1.1127-.0545-.1199-.1744-.1963-.3071-.1963h-.5111c-.2009 0-.3289-.2009-.2551-.3835.3289-.8073.9708-1.4763 1.7655-1.8925.1963-.1035.2659-.3398.1635-.5329-.1035-.1963-.3398-.2659-.5329-.1635-.9817.5111-1.7437 1.3308-2.1526 2.3273H6.6254c-.0654 0-.1199-.0436-.1308-.0981-.0109-.0654.0109-.1308.0654-.1635 1.1888-.8073 2.6544-1.152 4.1092-.9708.3071.0327.5983-.1635.6636-.4633.0654-.2985-.1199-.5874-.4088-.6854-1.8073-.5983-3.7764-.2768-5.329.8073-.2877.2009-.5329.4306-.7509.674-.4633.5177-.7074 1.1888-.6745 1.8925.0327.6854.3398 1.3418.8725 1.8073.5329.4656 1.2161.7291 1.9233.7291h11.0319c.1635 0 .3181-.0763.4088-.2009.0872-.1199.1091-.2768.0545-.4088-.1199-.2877-.3507-.5329-.6288-.7074-.2768-.1744-.6071-.2659-.9489-.2659-.1963 0-.3726-.1199-.4523-.2985-.2009-.4633-.5111-.8725-.8943-1.1996.1853-.2442.3398-.5111.4633-.7982.0436-.1091.0327-.2333-.0218-.3398z"/>
+              </svg>
+            </span>
+          )}
+          {/* Cache status badge */}
+          {(() => {
+            const cache = getCacheInfo(entry.response.headers);
+            if (cache.cfCacheStatus) {
+              const isHit = cache.cfCacheStatus.toUpperCase() === 'HIT';
+              return (
+                <span
+                  className={`flex-shrink-0 px-1 py-0.5 text-[10px] font-medium rounded ${
+                    isHit 
+                      ? 'bg-emerald-900/70 text-emerald-300' 
+                      : 'bg-gray-700/70 text-gray-400'
+                  }`}
+                  title={`CF Cache: ${cache.cfCacheStatus}${cache.maxAge ? ` (max-age: ${cache.maxAge}s)` : ''}`}
+                >
+                  {isHit ? 'HIT' : cache.cfCacheStatus}
+                </span>
+              );
+            } else if (cache.cacheable) {
+              return (
+                <span
+                  className="flex-shrink-0 px-1 py-0.5 text-[10px] font-medium rounded bg-teal-900/70 text-teal-300"
+                  title={`Cacheable: max-age=${cache.maxAge}s`}
+                >
+                  cache
+                </span>
+              );
+            }
+            return null;
+          })()}
         </div>
         <div className="text-xs text-gray-500 truncate">{getUrlDomain(entry.request.url)}</div>
       </div>
@@ -474,6 +608,121 @@ function WaterfallRow({
   );
 }
 
+// Bandwidth Chart Component
+function BandwidthChart({ 
+  bandwidth, 
+  maxTime, 
+  pageTimings 
+}: { 
+  bandwidth: Array<{ time: number; bytesIn: number }>; 
+  maxTime: number;
+  pageTimings: any;
+}) {
+  // Find max bandwidth for scaling
+  const maxBandwidth = Math.max(...bandwidth.map(b => b.bytesIn), 1);
+  const maxBandwidthKbps = (maxBandwidth * 10) / 1024; // Convert to Kbps (100ms intervals)
+  
+  // Calculate total bytes
+  const totalBytes = bandwidth.reduce((sum, b) => sum + b.bytesIn, 0);
+  
+  return (
+    <div className="border-t border-gray-700 p-4">
+      <div className="flex items-center justify-between mb-2">
+        <h4 className="text-sm font-medium text-gray-300">Bandwidth Usage</h4>
+        <span className="text-xs text-gray-500">
+          Peak: {formatBytes(maxBandwidth * 10)}/s | Total: {formatBytes(totalBytes)}
+        </span>
+      </div>
+      
+      <div className="relative h-16 bg-gray-800 rounded overflow-hidden">
+        {/* Bandwidth area chart */}
+        <svg 
+          viewBox={`0 0 ${bandwidth.length} 100`} 
+          preserveAspectRatio="none"
+          className="w-full h-full"
+        >
+          {/* Area fill */}
+          <path
+            d={`M 0 100 ${bandwidth.map((b, i) => 
+              `L ${i} ${100 - (b.bytesIn / maxBandwidth) * 100}`
+            ).join(' ')} L ${bandwidth.length - 1} 100 Z`}
+            fill="url(#bandwidthGradient)"
+            opacity="0.6"
+          />
+          {/* Line */}
+          <path
+            d={`M 0 ${100 - (bandwidth[0]?.bytesIn / maxBandwidth) * 100} ${bandwidth.map((b, i) => 
+              `L ${i} ${100 - (b.bytesIn / maxBandwidth) * 100}`
+            ).join(' ')}`}
+            fill="none"
+            stroke="#3B82F6"
+            strokeWidth="1.5"
+            vectorEffect="non-scaling-stroke"
+          />
+          <defs>
+            <linearGradient id="bandwidthGradient" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#3B82F6" stopOpacity="0.8" />
+              <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.1" />
+            </linearGradient>
+          </defs>
+        </svg>
+        
+        {/* Event markers */}
+        {pageTimings && (
+          <>
+            {pageTimings._firstContentfulPaint && pageTimings._firstContentfulPaint > 0 && (
+              <div
+                className="absolute top-0 bottom-0 w-0.5"
+                style={{
+                  left: `${(pageTimings._firstContentfulPaint / maxTime) * 100}%`,
+                  backgroundColor: EVENT_COLORS.firstContentfulPaint,
+                }}
+                title={`FCP: ${formatTime(pageTimings._firstContentfulPaint)}`}
+              />
+            )}
+            {pageTimings.onContentLoad > 0 && (
+              <div
+                className="absolute top-0 bottom-0 w-0.5"
+                style={{
+                  left: `${(pageTimings.onContentLoad / maxTime) * 100}%`,
+                  backgroundColor: EVENT_COLORS.domContentLoaded,
+                }}
+                title={`DOMContentLoaded: ${formatTime(pageTimings.onContentLoad)}`}
+              />
+            )}
+            {pageTimings.onLoad > 0 && (
+              <div
+                className="absolute top-0 bottom-0 w-0.5"
+                style={{
+                  left: `${(pageTimings.onLoad / maxTime) * 100}%`,
+                  backgroundColor: EVENT_COLORS.load,
+                }}
+                title={`Load: ${formatTime(pageTimings.onLoad)}`}
+              />
+            )}
+          </>
+        )}
+        
+        {/* Y-axis labels */}
+        <div className="absolute left-1 top-1 text-[10px] text-gray-400">
+          {maxBandwidthKbps > 1024 
+            ? `${(maxBandwidthKbps / 1024).toFixed(1)} MB/s`
+            : `${Math.round(maxBandwidthKbps)} KB/s`
+          }
+        </div>
+        <div className="absolute left-1 bottom-1 text-[10px] text-gray-400">0</div>
+      </div>
+      
+      {/* Time scale */}
+      <div className="flex justify-between mt-1 text-[10px] text-gray-500">
+        <span>0ms</span>
+        <span>{formatTime(maxTime * 0.5)}</span>
+        <span>{formatTime(maxTime)}</span>
+      </div>
+    </div>
+  );
+}
+
 // Main HarViewer Component
 export default function HarViewer({ testId, tenantId }: HarViewerProps) {
   const [harData, setHarData] = useState<HarData | null>(null);
@@ -506,14 +755,45 @@ export default function HarViewer({ testId, tenantId }: HarViewerProps) {
   }, [testId, tenantId]);
 
   // Calculate max time for waterfall scaling
-  const { maxTime, filteredEntries, pageTimings, stats } = useMemo(() => {
+  const { maxTime, filteredEntries, pageTimings, stats, preloadMap } = useMemo(() => {
     if (!harData?.log?.entries) {
-      return { maxTime: 1000, filteredEntries: [], pageTimings: null, stats: null };
+      return { maxTime: 1000, filteredEntries: [], pageTimings: null, stats: null, preloadMap: new Map() };
     }
 
     const entries = harData.log.entries;
     const page = harData.log.pages?.[0];
     const pageTimings = page?.pageTimings;
+
+    // Find document entry and parse Link headers for preload/prefetch hints
+    const documentEntry = entries.find(e => e._resourceType === 'document');
+    let preloadHints = new Map<string, { type: 'preload' | 'prefetch' | 'preconnect' | 'early-hints'; as?: string }>();
+    
+    if (documentEntry) {
+      const baseUrl = documentEntry.request.url;
+      
+      // Check for Link header in response
+      const linkHeader = documentEntry.response.headers.find(
+        h => h.name.toLowerCase() === 'link'
+      );
+      if (linkHeader?.value) {
+        preloadHints = parseLinkHeader(linkHeader.value, baseUrl);
+      }
+      
+      // Check for 103 Early Hints (would be a separate entry with status 103)
+      const earlyHintsEntry = entries.find(e => e.response.status === 103);
+      if (earlyHintsEntry) {
+        const earlyLinkHeader = earlyHintsEntry.response.headers.find(
+          h => h.name.toLowerCase() === 'link'
+        );
+        if (earlyLinkHeader?.value) {
+          const earlyHints = parseLinkHeader(earlyLinkHeader.value, baseUrl);
+          // Mark these as early-hints
+          for (const [url, hint] of earlyHints) {
+            preloadHints.set(url, { ...hint, type: 'early-hints' });
+          }
+        }
+      }
+    }
 
     // Filter entries by type
     const filtered = filterType === 'all'
@@ -548,6 +828,7 @@ export default function HarViewer({ testId, tenantId }: HarViewerProps) {
       filteredEntries: filtered,
       pageTimings,
       stats: { totalRequests: entries.length, totalSize, typeCount },
+      preloadMap: preloadHints,
     };
   }, [harData, filterType]);
 
@@ -797,6 +1078,7 @@ export default function HarViewer({ testId, tenantId }: HarViewerProps) {
                 maxTime={maxTime}
                 isSelected={selectedEntry === index}
                 onSelect={() => setSelectedEntry(selectedEntry === index ? null : index)}
+                preloadInfo={preloadMap.get(entry.request.url) || null}
               />
               {selectedEntry === index && (
                 <div className="px-4 pb-4">
@@ -828,6 +1110,15 @@ export default function HarViewer({ testId, tenantId }: HarViewerProps) {
           <span>{formatTime(maxTime)}</span>
         </div>
       </div>
+
+      {/* Bandwidth Chart */}
+      {harData.log._bandwidth && harData.log._bandwidth.length > 0 && (
+        <BandwidthChart 
+          bandwidth={harData.log._bandwidth} 
+          maxTime={maxTime}
+          pageTimings={pageTimings}
+        />
+      )}
     </div>
   );
 }

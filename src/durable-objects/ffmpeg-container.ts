@@ -172,18 +172,6 @@ export class FFmpegContainer {
 			// Get container port
 			const port = container.getTcpPort(8080);
 
-			// Fetch video metadata for timing information
-			let videoMetadata: any = {};
-			try {
-				const metadataObj = await (this.env as any).TEST_ARTIFACTS.get(`${r2Path}/video-metadata.json`);
-				if (metadataObj) {
-					videoMetadata = JSON.parse(await metadataObj.text());
-					console.log(`[FFmpegDO] Video metadata: ${videoMetadata.frameCount} frames, ${videoMetadata.totalDuration}ms total, load at ${videoMetadata.loadCompleteTime}ms`);
-				}
-			} catch (e) {
-				console.log('[FFmpegDO] Could not load video metadata, using defaults');
-			}
-
 			// Fetch all frames from R2 and send them to the container
 			// This avoids the callback problem (container can't call back to DO)
 			console.log(`[FFmpegDO] Fetching ${frameCount} frames from R2...`);
@@ -206,30 +194,81 @@ export class FFmpegContainer {
 					framesData.push(base64);
 				}
 				
-				if (i % 50 === 0) {
+				if (i % 20 === 0) {
 					console.log(`[FFmpegDO] Fetched frame ${i}/${frameCount}`);
 				}
 			}
 			
-			console.log(`[FFmpegDO] Sending ${framesData.length} frames to container with timing data...`);
+			console.log(`[FFmpegDO] Sending ${framesData.length} frames to container...`);
 
-			// Call container with frames data and timing metadata
-			const containerResponse = await port.fetch('http://container/process-video', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					jobId,
-					frames: framesData,
-					timestamps: videoMetadata.timestamps || [],
-					loadCompleteTime: videoMetadata.loadCompleteTime || videoMetadata.totalDuration || 5000,
-					totalDuration: videoMetadata.totalDuration || 5000,
-					r2Path,
-				}),
-			});
+			// Call container with retry logic for "not listening" errors
+			const MAX_RETRIES = 3;
+			const RETRY_DELAY_MS = 2000; // 2 seconds between retries
+			let containerResponse: Response | null = null;
+			let lastError: Error | null = null;
 
-			if (!containerResponse.ok) {
-				const errorText = await containerResponse.text();
-				throw new Error(`Container error: ${errorText}`);
+			for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+				try {
+					console.log(`[FFmpegDO] Attempt ${attempt}/${MAX_RETRIES} to contact container...`);
+					
+					const response = await port.fetch('http://container/process-video', {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({
+							jobId,
+							frames: framesData,
+							r2Path,
+						}),
+					});
+
+					// If we got a successful response, save it and break out of retry loop
+					if (response.ok) {
+						console.log(`[FFmpegDO] Container responded successfully on attempt ${attempt}`);
+						containerResponse = response;
+						break;
+					}
+
+					const errorText = await response.text();
+					lastError = new Error(`Container error: ${errorText}`);
+					
+					// Check if it's a "not listening" type error that's worth retrying
+					if (errorText.includes('not listening') || errorText.includes('ECONNREFUSED') || response.status >= 500) {
+						console.log(`[FFmpegDO] Container not ready (${errorText}), will retry...`);
+						if (attempt < MAX_RETRIES) {
+							await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+							continue;
+						}
+					}
+					
+					// Non-retryable error
+					throw lastError;
+
+				} catch (fetchError) {
+					lastError = fetchError instanceof Error ? fetchError : new Error(String(fetchError));
+					const errorMsg = lastError.message.toLowerCase();
+					
+					// Check if error is retryable (connection issues, not listening, etc.)
+					const isRetryable = errorMsg.includes('not listening') || 
+						errorMsg.includes('econnrefused') ||
+						errorMsg.includes('connection') ||
+						errorMsg.includes('timeout') ||
+						errorMsg.includes('network');
+
+					console.log(`[FFmpegDO] Attempt ${attempt} failed: ${lastError.message}`);
+					
+					if (isRetryable && attempt < MAX_RETRIES) {
+						console.log(`[FFmpegDO] Waiting ${RETRY_DELAY_MS}ms before retry...`);
+						await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+						continue;
+					}
+					
+					// Non-retryable or exhausted retries
+					throw lastError;
+				}
+			}
+
+			if (!containerResponse || !containerResponse.ok) {
+				throw lastError || new Error('Failed to contact container after retries');
 			}
 
 			const result = await containerResponse.json() as any;
@@ -282,44 +321,8 @@ export class FFmpegContainer {
 
 		} catch (error) {
 			console.error('[FFmpegDO] Error processing video:', error);
-			
-			// On container connection failure, fallback to metadata-only mode
-			// This allows client-side frame playback as an alternative
-			const errorMessage = error instanceof Error ? error.message : String(error);
-			const isContainerError = errorMessage.includes('Connection refused') || 
-									 errorMessage.includes('container port');
-			
-			if (isContainerError && this.currentJob) {
-				console.log('[FFmpegDO] Container unavailable, falling back to metadata mode');
-				
-				// Save metadata for client-side playback (fallback)
-				const frameMetadata = {
-					frameCount: this.currentJob.frameCount,
-					framesPath: `${this.currentJob.r2Path}/frames/`,
-					format: 'jpeg',
-					createdAt: Date.now(),
-					fallbackMode: true,
-					containerError: errorMessage,
-				};
-				
-				await (this.env as any).TEST_ARTIFACTS.put(
-					`${this.currentJob.r2Path}/video-metadata.json`,
-					JSON.stringify(frameMetadata),
-					{ httpMetadata: { contentType: 'application/json' } }
-				);
-				
-				return new Response(JSON.stringify({
-					success: true,
-					frameCount: this.currentJob.frameCount,
-					fallbackMode: true,
-					message: 'Container unavailable - using client-side frame playback',
-				}), {
-					headers: { 'Content-Type': 'application/json' }
-				});
-			}
-			
 			return new Response(JSON.stringify({ 
-				error: errorMessage 
+				error: error instanceof Error ? error.message : String(error) 
 			}), {
 				status: 500,
 				headers: { 'Content-Type': 'application/json' }

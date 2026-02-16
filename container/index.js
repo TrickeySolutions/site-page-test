@@ -118,6 +118,8 @@ app.post('/process-video', async (req, res) => {
 		// Write filter to a separate file to avoid escaping nightmares
 		const filterFile = `${tempDir}/filter.txt`;
 		const filterContent = [
+			// Scale to even dimensions (required by libx264) - must be first
+			`scale=trunc(iw/2)*2:trunc(ih/2)*2`,
 			// Timer overlay - shows elapsed time in ms
 			`drawtext=fontfile='${fontPath}':text='%{eif\\:t*1000\\:d} ms':fontcolor=white:fontsize=32:box=1:boxcolor=black@0.8:boxborderw=10:x=20:y=20`,
 			// Load complete marker

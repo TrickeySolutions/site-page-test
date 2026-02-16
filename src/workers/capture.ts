@@ -52,10 +52,6 @@ export async function captureTest(
 
 		// Collect network events for HAR
 		const networkEvents: any[] = [];
-		
-		// Collect console logs from the page
-		const consoleLogs: { level: string; text: string; timestamp: number; source?: string; url?: string; line?: number }[] = [];
-		const consoleStartTime = Date.now();
 		cdp.on('Network.requestWillBeSent', (event: any) => {
 			networkEvents.push({ method: 'Network.requestWillBeSent', params: event });
 		});
@@ -68,65 +64,36 @@ export async function captureTest(
 		cdp.on('Network.loadingFailed', (event: any) => {
 			networkEvents.push({ method: 'Network.loadingFailed', params: event });
 		});
+		cdp.on('Network.dataReceived', (event: any) => {
+			networkEvents.push({ method: 'Network.dataReceived', params: event });
+		});
 
-		// Enable network, performance, and runtime domains
+		// Collect console logs
+		const consoleLogs: Array<{ level: string; text: string; timestamp: number; url?: string; line?: number }> = [];
+		page.on('console', (msg: any) => {
+			consoleLogs.push({
+				level: msg.type(),
+				text: msg.text(),
+				timestamp: Date.now(),
+				url: msg.location()?.url,
+				line: msg.location()?.lineNumber,
+			});
+		});
+
+		// Enable network and performance domains
 		await cdp.send('Network.enable');
 		await cdp.send('Performance.enable');
 		await cdp.send('Page.enable');
-		await cdp.send('Runtime.enable');
-		await cdp.send('Log.enable');
-		
-		// Listen for console messages
-		cdp.on('Runtime.consoleAPICalled', (event: any) => {
-			const args = event.args?.map((arg: any) => arg.value || arg.description || String(arg.type)).join(' ') || '';
-			consoleLogs.push({
-				level: event.type || 'log',
-				text: args,
-				timestamp: Date.now() - consoleStartTime,
-				source: 'console',
-			});
-		});
-		
-		// Listen for JavaScript exceptions
-		cdp.on('Runtime.exceptionThrown', (event: any) => {
-			const exception = event.exceptionDetails;
-			consoleLogs.push({
-				level: 'error',
-				text: exception?.text || exception?.exception?.description || 'Unknown error',
-				timestamp: Date.now() - consoleStartTime,
-				source: 'exception',
-				url: exception?.url,
-				line: exception?.lineNumber,
-			});
-		});
-		
-		// Listen for browser log entries
-		cdp.on('Log.entryAdded', (event: any) => {
-			const entry = event.entry;
-			consoleLogs.push({
-				level: entry.level || 'info',
-				text: entry.text || '',
-				timestamp: Date.now() - consoleStartTime,
-				source: entry.source || 'browser',
-				url: entry.url,
-				line: entry.lineNumber,
-			});
-		});
-		console.log('[Capture] Console log collection enabled');
 
 		// ============================================================
 		// HIGH-FPS VIDEO CAPTURE using CDP Screencast
-		// Captures frames during page load + post-load period for smooth video
-		// Similar to WebPageTest filmstrip view
+		// This captures frames at up to 60fps during page load
 		// ============================================================
 		
 		const frames: { data: Uint8Array; timestamp: number }[] = [];
-		const MAX_FRAMES = 900; // Cap at 900 frames (~15 seconds at 60fps)
-		const MIN_CAPTURE_DURATION = 5000; // Minimum 5 seconds of capture
-		const POST_LOAD_CAPTURE = 2000; // Continue capturing 2 seconds after load
+		const MAX_FRAMES = 600; // Cap at 600 frames (~10 seconds at 60fps)
 		const captureStartTime = Date.now();
 		let screencastActive = true;
-		let loadCompleteTime: number | null = null;
 		
 		// Helper function to decode base64 to Uint8Array (works reliably in Workers)
 		const base64ToUint8Array = (base64: string): Uint8Array => {
@@ -173,164 +140,6 @@ export async function captureTest(
 			everyNthFrame: 1, // Capture every frame
 		});
 
-		// Set up Web Vitals observers BEFORE navigation
-		// This is critical - LCP/CLS/TBT observers must be registered before page load to capture entries
-		await page.evaluateOnNewDocument(() => {
-			// Store vitals on window for later retrieval
-			(window as any).__webVitals = {
-				lcp: undefined,
-				lcpElement: undefined,
-				fcp: undefined,
-				cls: 0,
-				clsEntries: [],
-				// TBT: Total Blocking Time - sum of long task durations over 50ms
-				tbt: 0,
-				longTasks: [],
-				// INP: Interaction to Next Paint - worst interaction latency
-				inp: undefined,
-				interactions: [],
-				// First Input Delay
-				fid: undefined,
-			};
-
-			// LCP Observer - captures the largest contentful paint with element details
-			try {
-				const lcpObserver = new PerformanceObserver((list) => {
-					const entries = list.getEntries();
-					if (entries.length > 0) {
-						const lastEntry = entries[entries.length - 1] as any;
-						(window as any).__webVitals.lcp = lastEntry.startTime;
-						const el = lastEntry.element;
-						(window as any).__webVitals.lcpDetails = {
-							element: el?.tagName || 'unknown',
-							id: el?.id || undefined,
-							className: el?.className || undefined,
-							url: lastEntry.url || el?.src || el?.currentSrc || undefined,
-							size: lastEntry.size || 0,
-							loadTime: lastEntry.loadTime || 0,
-							renderTime: lastEntry.renderTime || 0,
-							startTime: lastEntry.startTime,
-						};
-					}
-				});
-				lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
-			} catch (e) {
-				console.log('LCP observer not supported');
-			}
-
-			// FCP Observer - captures first contentful paint
-			try {
-				const paintObserver = new PerformanceObserver((list) => {
-					const entries = list.getEntries();
-					const fcpEntry = entries.find((e) => e.name === 'first-contentful-paint');
-					if (fcpEntry) {
-						(window as any).__webVitals.fcp = fcpEntry.startTime;
-					}
-				});
-				paintObserver.observe({ type: 'paint', buffered: true });
-			} catch (e) {
-				console.log('Paint observer not supported');
-			}
-
-			// CLS Observer - accumulates layout shift scores with source details
-			try {
-				const clsObserver = new PerformanceObserver((list) => {
-					for (const entry of list.getEntries() as any[]) {
-						if (!entry.hadRecentInput) {
-							(window as any).__webVitals.cls += entry.value;
-							// Get shifted element info
-							const sources = entry.sources?.map((s: any) => ({
-								node: s.node?.tagName || 'unknown',
-								previousRect: s.previousRect ? {
-									x: s.previousRect.x, y: s.previousRect.y,
-									width: s.previousRect.width, height: s.previousRect.height
-								} : null,
-								currentRect: s.currentRect ? {
-									x: s.currentRect.x, y: s.currentRect.y,
-									width: s.currentRect.width, height: s.currentRect.height
-								} : null,
-							})) || [];
-							(window as any).__webVitals.clsEntries.push({
-								value: entry.value,
-								startTime: entry.startTime,
-								sources,
-							});
-						}
-					}
-				});
-				clsObserver.observe({ type: 'layout-shift', buffered: true });
-			} catch (e) {
-				console.log('CLS observer not supported');
-			}
-
-			// Long Tasks Observer - for TBT (Total Blocking Time) calculation
-			// TBT = sum of (task duration - 50ms) for all tasks > 50ms
-			try {
-				const longTaskObserver = new PerformanceObserver((list) => {
-					for (const entry of list.getEntries()) {
-						const blockingTime = entry.duration - 50; // Time over 50ms threshold
-						if (blockingTime > 0) {
-							(window as any).__webVitals.tbt += blockingTime;
-							(window as any).__webVitals.longTasks.push({
-								duration: entry.duration,
-								blockingTime: blockingTime,
-								startTime: entry.startTime,
-							});
-						}
-					}
-				});
-				longTaskObserver.observe({ type: 'longtask', buffered: true });
-			} catch (e) {
-				console.log('Long Tasks observer not supported');
-			}
-
-			// Event Timing Observer - for INP (Interaction to Next Paint) and FID
-			try {
-				const eventTimingObserver = new PerformanceObserver((list) => {
-					for (const entry of list.getEntries() as any[]) {
-						// FID is the first input's processing delay
-						if ((window as any).__webVitals.fid === undefined && entry.processingStart) {
-							(window as any).__webVitals.fid = entry.processingStart - entry.startTime;
-						}
-						
-						// INP tracks the worst interaction latency
-						// Duration includes input delay + processing time + presentation delay
-						if (entry.duration > 0) {
-							(window as any).__webVitals.interactions.push({
-								duration: entry.duration,
-								type: entry.name,
-								startTime: entry.startTime,
-							});
-							
-							// Update INP if this interaction is worse
-							const currentInp = (window as any).__webVitals.inp;
-							if (currentInp === undefined || entry.duration > currentInp) {
-								(window as any).__webVitals.inp = entry.duration;
-							}
-						}
-					}
-				});
-				eventTimingObserver.observe({ type: 'event', buffered: true, durationThreshold: 16 } as any);
-			} catch (e) {
-				console.log('Event Timing observer not supported');
-			}
-
-			// First Input Delay Observer (fallback for older browsers)
-			try {
-				const fidObserver = new PerformanceObserver((list) => {
-					const entries = list.getEntries();
-					if (entries.length > 0 && (window as any).__webVitals.fid === undefined) {
-						const firstInput = entries[0] as any;
-						(window as any).__webVitals.fid = firstInput.processingStart - firstInput.startTime;
-					}
-				});
-				fidObserver.observe({ type: 'first-input', buffered: true });
-			} catch (e) {
-				console.log('FID observer not supported');
-			}
-		});
-		console.log('[Capture] Web Vitals observers injected (LCP, FCP, CLS, TBT, INP, FID)');
-
 		// Navigate to URL
 		console.log('[Capture] Navigating to:', url);
 		const navigationStart = Date.now();
@@ -340,29 +149,19 @@ export async function captureTest(
 				waitUntil: 'load',
 				timeout: 60000
 			});
-			loadCompleteTime = Date.now() - captureStartTime;
-			console.log(`[Capture] Navigation complete at ${loadCompleteTime}ms`);
+			console.log('[Capture] Navigation complete');
 		} catch (navError) {
 			const errorMsg = navError instanceof Error ? navError.message : String(navError);
 			console.log('[Capture] Navigation timeout/error, continuing:', errorMsg);
-			loadCompleteTime = Date.now() - captureStartTime;
 		}
 
-		// Continue capturing after load completes to:
-		// 1. Catch late-rendering content (lazy-loaded images, animations)
-		// 2. Ensure minimum video duration for meaningful playback
-		const elapsedSoFar = Date.now() - captureStartTime;
-		const remainingMinCapture = Math.max(0, MIN_CAPTURE_DURATION - elapsedSoFar);
-		const postLoadWait = Math.max(POST_LOAD_CAPTURE, remainingMinCapture);
-		
-		console.log(`[Capture] Continuing capture for ${postLoadWait}ms (elapsed: ${elapsedSoFar}ms)`);
-		await new Promise(resolve => setTimeout(resolve, postLoadWait));
+		// Continue capturing for a bit after load to catch late rendering
+		await new Promise(resolve => setTimeout(resolve, 2000));
 		
 		// Stop screencast
 		screencastActive = false;
 		await cdp.send('Page.stopScreencast');
-		const totalCaptureTime = Date.now() - captureStartTime;
-		console.log(`[Capture] Screencast stopped. Captured ${frames.length} frames in ${totalCaptureTime}ms`);
+		console.log(`[Capture] Screencast stopped. Captured ${frames.length} frames in ${Date.now() - captureStartTime}ms`);
 
 		// Take final high-quality PNG screenshot
 		console.log('[Capture] Taking final screenshot');
@@ -409,11 +208,9 @@ export async function captureTest(
 					}
 				
 				// Save frame metadata for video generation
-				// Include load complete time for timer overlay
 				const frameMetadata = {
 					frameCount: frames.length,
 					totalDuration,
-					loadCompleteTime: loadCompleteTime || totalDuration,
 					actualFps: parseFloat(actualFps as string),
 					format: 'jpeg',
 					resolution: { width: 1280, height: 720 },
@@ -479,55 +276,228 @@ export async function captureTest(
 			console.log('[Capture] Failed to collect basic metrics:', metricsError instanceof Error ? metricsError.message : String(metricsError));
 		}
 
-		// Get Web Vitals from pre-registered observers (set up before navigation)
-		let webVitals: any = { lcp: undefined, fcp: undefined, cls: 0, tbt: 0, inp: undefined, fid: undefined };
+		// Get Web Vitals using buffered entries (works after page load)
+		let webVitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
+		let vitalsDetails: any = {};
 		try {
-			webVitals = await page.evaluate(() => {
-				// Read from observers set up before navigation
-				const vitals = (window as any).__webVitals || { 
-					lcp: undefined, fcp: undefined, cls: 0, tbt: 0, inp: undefined, fid: undefined 
-				};
-				
-				// Fallback: try paint entries if FCP not captured by observer
-				if (vitals.fcp === undefined) {
+			const vitalsResult = await page.evaluate(() => {
+				return new Promise((resolve) => {
+					const vitals: any = { lcp: undefined, fcp: undefined, cls: 0 };
+					const details: any = {};
+					
+					// Get FCP from paint entries (always available after paint)
 					try {
 						const paintEntries = (performance as any).getEntriesByType('paint');
 						const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
 						if (fcpEntry) vitals.fcp = fcpEntry.startTime;
 					} catch (e) {}
-				}
-				
-				// Fallback for LCP: if still undefined, use a sensible approximation
-				// but ensure it's never less than FCP
-				if (vitals.lcp === undefined) {
-					const navEntry = (performance as any).getEntriesByType('navigation')[0];
-					if (navEntry) {
-						// Use loadEventEnd as fallback (more accurate than domContentLoaded for LCP)
-						vitals.lcp = navEntry.loadEventEnd || navEntry.domContentLoadedEventEnd;
-					}
-				}
-				
-				// Sanity check: LCP should never be less than FCP
-				if (vitals.lcp !== undefined && vitals.fcp !== undefined && vitals.lcp < vitals.fcp) {
-					// If LCP < FCP, use FCP as the minimum bound
-					vitals.lcp = vitals.fcp;
-				}
-				
-				return {
-					lcp: vitals.lcp,
-					lcpDetails: vitals.lcpDetails,
-					fcp: vitals.fcp,
-					cls: vitals.cls || 0,
-					clsEntries: vitals.clsEntries || [],
-					tbt: vitals.tbt || 0,
-					longTasks: vitals.longTasks || [],
-					longTaskCount: vitals.longTasks?.length || 0,
-					inp: vitals.inp,
-					fid: vitals.fid,
-					interactions: vitals.interactions || [],
-					interactionCount: vitals.interactions?.length || 0,
-				};
+					
+					// Collect LCP using PerformanceObserver with buffered entries
+					let lcpCollected = false;
+					try {
+						const lcpObserver = new PerformanceObserver((list) => {
+							const entries = list.getEntries();
+							if (entries.length > 0) {
+								const lastLcp = entries[entries.length - 1] as any;
+								vitals.lcp = lastLcp.startTime;
+								details.lcp = lastLcp.startTime;
+								details.lcpDetails = {
+									element: lastLcp.element?.tagName || 'unknown',
+									id: lastLcp.element?.id || '',
+									className: lastLcp.element?.className || '',
+									url: lastLcp.url || '',
+									size: lastLcp.size || 0,
+									loadTime: lastLcp.loadTime || 0,
+									renderTime: lastLcp.renderTime || 0,
+									startTime: lastLcp.startTime,
+								};
+							}
+							lcpCollected = true;
+						});
+						lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
+					} catch (e) {}
+					
+					// Collect CLS using PerformanceObserver with buffered entries
+					let clsCollected = false;
+					try {
+						const clsObserver = new PerformanceObserver((list) => {
+							const entries = list.getEntries();
+							let clsValue = 0;
+							const clsEntries: any[] = [];
+							entries.forEach((entry: any) => {
+								if (!entry.hadRecentInput) {
+									clsValue += entry.value;
+									clsEntries.push({
+										value: entry.value,
+										startTime: entry.startTime,
+										sources: entry.sources?.map((s: any) => ({
+											node: s.node?.tagName || 'unknown',
+											previousRect: s.previousRect ? {
+												x: s.previousRect.x, y: s.previousRect.y,
+												width: s.previousRect.width, height: s.previousRect.height
+											} : null,
+											currentRect: s.currentRect ? {
+												x: s.currentRect.x, y: s.currentRect.y,
+												width: s.currentRect.width, height: s.currentRect.height
+											} : null,
+										})) || [],
+									});
+								}
+							});
+							vitals.cls = clsValue;
+							details.cls = clsValue;
+							details.clsEntries = clsEntries;
+							clsCollected = true;
+						});
+						clsObserver.observe({ type: 'layout-shift', buffered: true });
+					} catch (e) {}
+					
+					// Collect long tasks using PerformanceObserver
+					try {
+						const longTaskObserver = new PerformanceObserver((list) => {
+							const entries = list.getEntries();
+							let tbt = 0;
+							const longTasks: any[] = [];
+							entries.forEach((entry: any) => {
+								const blockingTime = Math.max(0, entry.duration - 50);
+								tbt += blockingTime;
+								longTasks.push({
+									duration: entry.duration,
+									blockingTime,
+									startTime: entry.startTime,
+								});
+							});
+							details.tbt = tbt;
+							details.longTasks = longTasks;
+						});
+						longTaskObserver.observe({ type: 'longtask', buffered: true });
+					} catch (e) {}
+					
+					// Collect navigation timing breakdown for TTFB analysis
+					try {
+						const navEntry = (performance as any).getEntriesByType('navigation')[0] as any;
+						if (navEntry) {
+							// TTFB breakdown
+							details.ttfbBreakdown = {
+								redirect: navEntry.redirectEnd - navEntry.redirectStart,
+								dnsLookup: navEntry.domainLookupEnd - navEntry.domainLookupStart,
+								tcpConnection: navEntry.connectEnd - navEntry.connectStart,
+								tlsNegotiation: navEntry.secureConnectionStart > 0 
+									? navEntry.connectEnd - navEntry.secureConnectionStart 
+									: 0,
+								requestTime: navEntry.responseStart - navEntry.requestStart,
+								responseTime: navEntry.responseEnd - navEntry.responseStart,
+								ttfb: navEntry.responseStart - navEntry.requestStart,
+							};
+							
+							// Navigation timing
+							details.navigationTiming = {
+								fetchStart: navEntry.fetchStart,
+								domainLookupStart: navEntry.domainLookupStart,
+								domainLookupEnd: navEntry.domainLookupEnd,
+								connectStart: navEntry.connectStart,
+								connectEnd: navEntry.connectEnd,
+								requestStart: navEntry.requestStart,
+								responseStart: navEntry.responseStart,
+								responseEnd: navEntry.responseEnd,
+								domInteractive: navEntry.domInteractive,
+								domContentLoadedEventStart: navEntry.domContentLoadedEventStart,
+								domContentLoadedEventEnd: navEntry.domContentLoadedEventEnd,
+								domComplete: navEntry.domComplete,
+								loadEventStart: navEntry.loadEventStart,
+								loadEventEnd: navEntry.loadEventEnd,
+								transferSize: navEntry.transferSize,
+								encodedBodySize: navEntry.encodedBodySize,
+								decodedBodySize: navEntry.decodedBodySize,
+							};
+
+							// Server timing if available
+							if (navEntry.serverTiming && navEntry.serverTiming.length > 0) {
+								details.serverTiming = navEntry.serverTiming.map((st: any) => ({
+									name: st.name,
+									duration: st.duration,
+									description: st.description,
+								}));
+							}
+						}
+					} catch (e) {}
+
+					// FCP details - what was first painted
+					try {
+						const paintEntries = (performance as any).getEntriesByType('paint');
+						const fcpEntry = paintEntries?.find((e: any) => e.name === 'first-contentful-paint');
+						const fpEntry = paintEntries?.find((e: any) => e.name === 'first-paint');
+						if (fcpEntry || fpEntry) {
+							details.fcpDetails = {
+								fcp: fcpEntry?.startTime || 0,
+								fp: fpEntry?.startTime || 0,
+								fcpToLcpDelta: vitals.lcp ? (vitals.lcp - (fcpEntry?.startTime || 0)) : 0,
+							};
+						}
+					} catch (e) {}
+
+					// Resource hints analysis
+					try {
+						const links = Array.from(document.querySelectorAll('link'));
+						const resourceHints = {
+							preconnect: links.filter(l => l.rel === 'preconnect').map(l => l.href),
+							prefetch: links.filter(l => l.rel === 'prefetch').map(l => l.href),
+							preload: links.filter(l => l.rel === 'preload').map(l => ({ href: l.href, as: l.getAttribute('as') })),
+							dnsPrefetch: links.filter(l => l.rel === 'dns-prefetch').map(l => l.href),
+						};
+						if (resourceHints.preconnect.length > 0 || resourceHints.prefetch.length > 0 || 
+							resourceHints.preload.length > 0 || resourceHints.dnsPrefetch.length > 0) {
+							details.resourceHints = resourceHints;
+						}
+					} catch (e) {}
+
+					// Check for render-blocking resources
+					try {
+						const resources = (performance as any).getEntriesByType('resource') as any[];
+						const fcpTime = vitals.fcp || 1000;
+						const renderBlockingResources: any[] = [];
+						
+						resources.forEach((r: any) => {
+							// Resources that finished loading before FCP and are CSS or sync JS
+							if (r.responseEnd < fcpTime) {
+								const isCSS = r.name.match(/\.css(\?|$)/i);
+								const isJS = r.name.match(/\.(js|mjs)(\?|$)/i);
+								if (isCSS || isJS) {
+									const renderBlocking = r.renderBlockingStatus === 'blocking' || 
+										(isCSS && r.startTime < fcpTime) ||
+										(isJS && !r.name.includes('async') && !r.name.includes('defer'));
+									if (renderBlocking) {
+										renderBlockingResources.push({
+											url: r.name,
+											type: isCSS ? 'css' : 'script',
+											duration: r.duration,
+											transferSize: r.transferSize,
+										});
+									}
+								}
+							}
+						});
+						
+						if (renderBlockingResources.length > 0) {
+							details.renderBlockingResources = renderBlockingResources;
+						}
+					} catch (e) {}
+					
+					// Give observers time to process buffered entries
+					setTimeout(() => {
+						// Fallback: if LCP still undefined, use loadEvent or domContentLoaded
+						if (vitals.lcp === undefined) {
+							const navEntry = (performance as any).getEntriesByType('navigation')[0];
+							if (navEntry) {
+								vitals.lcp = navEntry.domContentLoadedEventEnd || navEntry.loadEventEnd;
+							}
+						}
+						resolve({ vitals, details });
+					}, 100);
+				});
 			});
+			webVitals = (vitalsResult as any).vitals;
+			vitalsDetails = (vitalsResult as any).details;
 			console.log('[Capture] Web Vitals collected:', JSON.stringify(webVitals));
 		} catch (vitalsError) {
 			console.log('[Capture] Failed to collect Web Vitals:', vitalsError instanceof Error ? vitalsError.message : String(vitalsError));
@@ -624,14 +594,16 @@ export async function captureTest(
 		}
 
 		// Build a simple HAR file manually (chrome-har doesn't work in Workers)
-		const pageTimingsForHar = {
-			domInteractive: metrics.domInteractive,
+		// Pass page metrics for accurate page timing events in waterfall
+		const pageMetricsForHar = {
 			domContentLoaded: metrics.domContentLoaded,
 			loadEvent: metrics.loadEvent,
+			domInteractive: metrics.domInteractive,
 			firstPaint: metrics.firstPaint,
-			firstContentfulPaint: metrics.firstContentfulPaint,
+			firstContentfulPaint: webVitals.fcp || metrics.firstContentfulPaint,
+			lcp: webVitals.lcp,
 		};
-		const har = JSON.stringify(buildSimpleHar(networkEvents, url, pageTimingsForHar), null, 2);
+		const har = JSON.stringify(buildSimpleHar(networkEvents, url, pageMetricsForHar), null, 2);
 
 		// Upload HAR to R2
 		await env.TEST_ARTIFACTS.put(`${r2Path}/network.har`, har, {
@@ -643,29 +615,19 @@ export async function captureTest(
 
 		// Upload console logs to R2
 		if (consoleLogs.length > 0) {
-			await env.TEST_ARTIFACTS.put(`${r2Path}/console.json`, JSON.stringify(consoleLogs, null, 2), {
+			await env.TEST_ARTIFACTS.put(`${r2Path}/console.json`, JSON.stringify(consoleLogs), {
 				httpMetadata: { contentType: 'application/json' },
 			});
-			console.log(`[Capture] Console logs saved: ${consoleLogs.length} entries`);
+			console.log('[Capture] Console logs uploaded:', consoleLogs.length, 'entries');
 		}
 
-		// Save detailed web vitals data for frontend drill-down
-		const webVitalsDetails = {
-			lcp: webVitals.lcp,
-			lcpDetails: webVitals.lcpDetails,
-			fcp: webVitals.fcp,
-			cls: webVitals.cls,
-			clsEntries: webVitals.clsEntries,
-			tbt: webVitals.tbt,
-			longTasks: webVitals.longTasks,
-			inp: webVitals.inp,
-			fid: webVitals.fid,
-			interactions: webVitals.interactions,
-		};
-		await env.TEST_ARTIFACTS.put(`${r2Path}/vitals-details.json`, JSON.stringify(webVitalsDetails, null, 2), {
-			httpMetadata: { contentType: 'application/json' },
-		});
-		console.log('[Capture] Web Vitals details saved');
+		// Upload vitals details to R2
+		if (Object.keys(vitalsDetails).length > 0) {
+			await env.TEST_ARTIFACTS.put(`${r2Path}/vitals-details.json`, JSON.stringify(vitalsDetails), {
+				httpMetadata: { contentType: 'application/json' },
+			});
+			console.log('[Capture] Vitals details uploaded');
+		}
 
 		// Calculate Speed Index approximation (based on visual progress)
 		// Simple approximation: average of FCP and LCP
@@ -703,18 +665,6 @@ export async function captureTest(
 				else if (metrics.ttfb > 800) score -= 7;
 			}
 			
-			// TBT: Good < 200ms, Needs Improvement < 600ms, Poor >= 600ms
-			if (webVitals.tbt) {
-				if (webVitals.tbt > 600) score -= 15;
-				else if (webVitals.tbt > 200) score -= 7;
-			}
-			
-			// INP: Good < 200ms, Needs Improvement < 500ms, Poor >= 500ms
-			if (webVitals.inp) {
-				if (webVitals.inp > 500) score -= 10;
-				else if (webVitals.inp > 200) score -= 5;
-			}
-			
 			// Page size penalty (every 1MB over 2MB)
 			const sizeMB = networkInfo.totalBytes / (1024 * 1024);
 			if (sizeMB > 2) {
@@ -730,9 +680,8 @@ export async function captureTest(
 			lcp: webVitals.lcp,
 			fcp: webVitals.fcp || metrics.firstContentfulPaint,
 			cls: webVitals.cls,
-			tbt: webVitals.tbt, // From Long Tasks observer
-			tti: metrics.domInteractive, // Approximation - true TTI requires more complex calculation
-			inp: webVitals.inp, // Interaction to Next Paint
+			tbt: 0, // Would need Long Tasks API
+			tti: metrics.domInteractive,
 			
 			// Connection metrics
 			ttfb: metrics.ttfb,
@@ -801,34 +750,26 @@ export async function captureTest(
 	}
 }
 
-// Normalize protocol string from CDP to HAR format
-function normalizeProtocol(protocol: string | undefined): string {
-	if (!protocol) return 'unknown';
-	// CDP returns lowercase like "h2", "h3", "http/1.1", "http/1.0"
-	const p = protocol.toLowerCase();
-	if (p === 'h2' || p === 'http/2' || p === 'http/2.0') return 'HTTP/2';
-	if (p === 'h3' || p === 'http/3') return 'HTTP/3';
-	if (p === 'http/1.1' || p === 'http/1.0') return p.toUpperCase();
-	if (p === 'spdy') return 'SPDY';
-	return protocol; // Return as-is if unknown
-}
-
-// Build a comprehensive HAR structure from CDP network events with detailed timings
-function buildSimpleHar(networkEvents: any[], pageUrl: string, pageTimings?: { domInteractive?: number; domContentLoaded?: number; loadEvent?: number; firstPaint?: number; firstContentfulPaint?: number }) {
+// Build a simple HAR structure from CDP network events
+function buildSimpleHar(networkEvents: any[], pageUrl: string, pageMetrics?: any) {
 	const requests = new Map<string, any>();
 	const responses = new Map<string, any>();
 	const loadingFinished = new Map<string, any>();
 	const loadingFailed = new Map<string, any>();
+	const dataReceived = new Map<string, number>(); // Track total bytes received per request
 	
-	// Find the earliest timestamp to use as baseline
-	let baseTimestamp = Infinity;
+	// Find the earliest request timestamp (navigation start)
+	let navigationStartTime = Infinity;
+	let navigationStartWallTime = 0;
 	
 	// Process events
 	for (const event of networkEvents) {
 		if (event.method === 'Network.requestWillBeSent') {
 			requests.set(event.params.requestId, event.params);
-			if (event.params.timestamp < baseTimestamp) {
-				baseTimestamp = event.params.timestamp;
+			// Track navigation start (first request, usually the document)
+			if (event.params.timestamp < navigationStartTime) {
+				navigationStartTime = event.params.timestamp;
+				navigationStartWallTime = event.params.wallTime;
 			}
 		} else if (event.method === 'Network.responseReceived') {
 			responses.set(event.params.requestId, event.params);
@@ -836,145 +777,218 @@ function buildSimpleHar(networkEvents: any[], pageUrl: string, pageTimings?: { d
 			loadingFinished.set(event.params.requestId, event.params);
 		} else if (event.method === 'Network.loadingFailed') {
 			loadingFailed.set(event.params.requestId, event.params);
+		} else if (event.method === 'Network.dataReceived') {
+			const current = dataReceived.get(event.params.requestId) || 0;
+			dataReceived.set(event.params.requestId, current + (event.params.dataLength || 0));
 		}
 	}
 	
-	// Build entries with detailed timing
+	// Helper to determine resource type from URL and response
+	const getResourceType = (url: string, mimeType: string, requestType?: string): string => {
+		if (requestType === 'Document') return 'document';
+		if (mimeType?.includes('javascript') || url.match(/\.(js|mjs)(\?|$)/i)) return 'script';
+		if (mimeType?.includes('css') || url.match(/\.css(\?|$)/i)) return 'stylesheet';
+		if (mimeType?.includes('image') || url.match(/\.(png|jpg|jpeg|gif|webp|svg|ico)(\?|$)/i)) return 'image';
+		if (mimeType?.includes('font') || url.match(/\.(woff|woff2|ttf|otf|eot)(\?|$)/i)) return 'font';
+		if (mimeType?.includes('html')) return 'document';
+		if (requestType === 'XHR' || requestType === 'Fetch') return 'xhr';
+		return 'other';
+	};
+	
+	// Build entries with proper timing
 	const entries: any[] = [];
 	for (const [requestId, request] of requests) {
 		const response = responses.get(requestId);
 		const finished = loadingFinished.get(requestId);
 		const failed = loadingFailed.get(requestId);
+		const url = request.request?.url || '';
+		const mimeType = response?.response?.mimeType || '';
 		
-		// Calculate relative start time from page load start
-		const startTime = (request.timestamp - baseTimestamp) * 1000;
+		// Calculate start time relative to navigation start (in ms)
+		const startTimeMs = (request.timestamp - navigationStartTime) * 1000;
 		
-		// Extract detailed timing from response if available
+		// Get response timing object (contains detailed timing breakdown)
 		const timing = response?.response?.timing;
-		let timings: any;
-		let totalTime = 0;
+		
+		// Calculate timing breakdown
+		// CDP timing object uses milliseconds relative to requestTime
+		// timing.requestTime is the start time in seconds
+		let blocked = 0;
+		let dns = 0;
+		let connect = 0;
+		let ssl = 0;
+		let send = 0;
+		let wait = 0;
+		let receive = 0;
 		
 		if (timing) {
-			// CDP timing values are in milliseconds relative to requestTime
-			const blocked = timing.dnsStart > 0 ? timing.dnsStart : (timing.connectStart > 0 ? timing.connectStart : 0);
-			const dns = timing.dnsEnd > 0 && timing.dnsStart > 0 ? timing.dnsEnd - timing.dnsStart : 0;
-			const connect = timing.connectEnd > 0 && timing.connectStart > 0 ? timing.connectEnd - timing.connectStart : 0;
-			const ssl = timing.sslEnd > 0 && timing.sslStart > 0 ? timing.sslEnd - timing.sslStart : 0;
-			const send = timing.sendEnd > 0 && timing.sendStart > 0 ? timing.sendEnd - timing.sendStart : 0;
-			const wait = timing.receiveHeadersEnd > 0 && timing.sendEnd > 0 ? timing.receiveHeadersEnd - timing.sendEnd : 0;
+			// Blocked/Queueing time (from request start to DNS start)
+			blocked = Math.max(0, timing.dnsStart > 0 ? timing.dnsStart : (timing.connectStart > 0 ? timing.connectStart : 0));
 			
-			// Calculate receive time from response received to loading finished
-			let receive = 0;
-			if (finished) {
-				receive = (finished.timestamp - response.timestamp) * 1000;
+			// DNS lookup time
+			if (timing.dnsStart >= 0 && timing.dnsEnd >= 0) {
+				dns = timing.dnsEnd - timing.dnsStart;
 			}
 			
-			timings = {
-				blocked: Math.max(0, blocked),
-				dns: Math.max(0, dns),
-				connect: Math.max(0, connect - ssl), // connect time minus SSL
-				ssl: Math.max(0, ssl),
-				send: Math.max(0, send),
-				wait: Math.max(0, wait),
-				receive: Math.max(0, receive),
-			};
+			// TCP connection time (includes SSL if applicable)
+			if (timing.connectStart >= 0 && timing.connectEnd >= 0) {
+				connect = timing.connectEnd - timing.connectStart;
+				
+				// SSL negotiation time (subset of connect)
+				if (timing.sslStart >= 0 && timing.sslEnd >= 0) {
+					ssl = timing.sslEnd - timing.sslStart;
+					// Adjust connect to not double-count SSL
+					connect = connect - ssl;
+				}
+			}
 			
-			totalTime = timings.blocked + timings.dns + timings.connect + timings.ssl + timings.send + timings.wait + timings.receive;
-		} else {
-			// Fallback to simple timing
-			const responseTime = response ? (response.timestamp - request.timestamp) * 1000 : 0;
-			const receiveTime = finished ? (finished.timestamp - (response?.timestamp || request.timestamp)) * 1000 : 0;
+			// Send time (from sendStart to sendEnd)
+			if (timing.sendStart >= 0 && timing.sendEnd >= 0) {
+				send = timing.sendEnd - timing.sendStart;
+			}
 			
-			timings = {
-				blocked: 0,
-				dns: 0,
-				connect: 0,
-				ssl: 0,
-				send: 0,
-				wait: Math.max(0, responseTime),
-				receive: Math.max(0, receiveTime),
-			};
-			totalTime = timings.wait + timings.receive;
+			// Wait time (TTFB - from sendEnd to receiveHeadersEnd)
+			if (timing.sendEnd >= 0 && timing.receiveHeadersEnd >= 0) {
+				wait = timing.receiveHeadersEnd - timing.sendEnd;
+			}
 		}
 		
-		// Determine resource type from mimeType
-		const mimeType = response?.response?.mimeType || request.type || 'other';
-		let resourceType = 'other';
-		if (mimeType.includes('html')) resourceType = 'document';
-		else if (mimeType.includes('javascript') || mimeType.includes('ecmascript')) resourceType = 'script';
-		else if (mimeType.includes('css')) resourceType = 'stylesheet';
-		else if (mimeType.includes('image')) resourceType = 'image';
-		else if (mimeType.includes('font') || mimeType.includes('woff')) resourceType = 'font';
-		else if (mimeType.includes('json')) resourceType = 'xhr';
-		else if (mimeType.includes('xml')) resourceType = 'xhr';
-		
-		// Parse URL for query string
-		let queryString: any[] = [];
-		try {
-			const urlObj = new URL(request.request?.url || '');
-			queryString = Array.from(urlObj.searchParams.entries()).map(([name, value]) => ({ name, value }));
-		} catch (e) {
-			// Invalid URL, skip query string parsing
+		// Calculate receive time (from response to loadingFinished)
+		if (response && finished) {
+			receive = Math.max(0, (finished.timestamp - response.timestamp) * 1000);
 		}
+		
+		// Total time
+		let totalTime = blocked + dns + connect + ssl + send + wait + receive;
+		
+		// Fallback if we couldn't calculate detailed timing
+		if (totalTime <= 0 && response) {
+			totalTime = (response.timestamp - request.timestamp) * 1000;
+			wait = totalTime; // Attribute all time to wait as fallback
+		}
+		
+		// Handle failed requests
+		const isFailed = !!failed;
+		const failedReason = failed?.errorText || failed?.blockedReason;
 		
 		entries.push({
 			startedDateTime: new Date(request.wallTime * 1000).toISOString(),
 			time: totalTime,
-			_startTime: startTime, // Custom field: ms from page start
-			_resourceType: resourceType, // Custom field for visualization
-			_priority: request.request?.initialPriority || 'Medium',
-			_initiator: {
-				type: request.initiator?.type || 'other',
-				url: request.initiator?.url || null,
-				lineNumber: request.initiator?.lineNumber,
-				columnNumber: request.initiator?.columnNumber,
-			},
-			_initiatorUrl: request.initiator?.url || (request.initiator?.stack?.callFrames?.[0]?.url) || null,
-			_failed: !!failed,
-			_failedReason: failed?.errorText,
+			_startTime: Math.max(0, startTimeMs), // Time relative to navigation start
 			request: {
 				method: request.request?.method || 'GET',
-				url: request.request?.url || '',
-				httpVersion: normalizeProtocol(response?.response?.protocol),
+				url: url,
+				httpVersion: response?.response?.protocol || 'HTTP/1.1',
 				headers: Object.entries(request.request?.headers || {}).map(([name, value]) => ({ name, value })),
-				queryString,
+				queryString: parseQueryString(url),
 				cookies: [],
 				headersSize: -1,
 				bodySize: request.request?.postDataEntries?.[0]?.bytes?.length || 0,
 				postData: request.request?.postData ? {
-					mimeType: request.request?.headers?.['Content-Type'] || 'application/x-www-form-urlencoded',
-					text: request.request?.postData,
+					mimeType: request.request?.headers?.['content-type'] || 'application/x-www-form-urlencoded',
+					text: request.request.postData,
 				} : undefined,
 			},
 			response: {
-				status: response?.response?.status || (failed ? 0 : 0),
-				statusText: response?.response?.statusText || (failed ? failed.errorText : ''),
-				httpVersion: normalizeProtocol(response?.response?.protocol),
+				status: response?.response?.status || (isFailed ? 0 : 0),
+				statusText: response?.response?.statusText || (isFailed ? 'Failed' : ''),
+				httpVersion: response?.response?.protocol || 'HTTP/1.1',
 				headers: Object.entries(response?.response?.headers || {}).map(([name, value]) => ({ name, value })),
 				cookies: [],
 				content: {
-					size: finished?.encodedDataLength || response?.response?.encodedDataLength || 0,
-					compression: 0,
-					mimeType: response?.response?.mimeType || 'application/octet-stream',
+					size: response?.response?.encodedDataLength || dataReceived.get(requestId) || 0,
+					mimeType: mimeType,
 				},
 				redirectURL: response?.response?.headers?.location || '',
-				headersSize: response?.response?.headersText?.length || -1,
-				bodySize: finished?.encodedDataLength || response?.response?.encodedDataLength || 0,
-				_transferSize: finished?.encodedDataLength || 0,
+				headersSize: -1,
+				bodySize: response?.response?.encodedDataLength || 0,
+				_transferSize: finished?.encodedDataLength || response?.response?.encodedDataLength || 0,
 			},
 			cache: {},
-			timings,
+			timings: {
+				blocked: Math.round(blocked),
+				dns: Math.round(dns),
+				connect: Math.round(connect),
+				ssl: Math.round(ssl),
+				send: Math.round(send),
+				wait: Math.round(wait),
+				receive: Math.round(receive),
+			},
 			serverIPAddress: response?.response?.remoteIPAddress,
 			connection: response?.response?.connectionId?.toString(),
+			// Custom fields
+			_resourceType: getResourceType(url, mimeType, request.type),
+			_priority: request.request?.initialPriority || 'Medium',
+			_initiator: request.initiator?.type || 'other',
+			_initiatorUrl: request.initiator?.url || (request.initiator?.stack?.callFrames?.[0]?.url),
+			_failed: isFailed,
+			_failedReason: failedReason,
 		});
 	}
 	
 	// Sort entries by start time
 	entries.sort((a, b) => a._startTime - b._startTime);
 	
-	// Calculate page end time
-	const lastEntry = entries[entries.length - 1];
-	const pageEndTime = lastEntry ? lastEntry._startTime + lastEntry.time : 0;
+	// Calculate page timings from metrics if available
+	const pageTimings: any = {
+		onContentLoad: pageMetrics?.domContentLoaded || -1,
+		onLoad: pageMetrics?.loadEvent || -1,
+	};
+	
+	if (pageMetrics) {
+		if (pageMetrics.domInteractive) pageTimings._domInteractive = pageMetrics.domInteractive;
+		if (pageMetrics.firstPaint) pageTimings._firstPaint = pageMetrics.firstPaint;
+		if (pageMetrics.firstContentfulPaint) pageTimings._firstContentfulPaint = pageMetrics.firstContentfulPaint;
+		if (pageMetrics.lcp) pageTimings._largestContentfulPaint = pageMetrics.lcp;
+	}
+	
+	// Calculate bandwidth data over time (bytes per 100ms interval)
+	const bandwidthData: Array<{ time: number; bytesIn: number }> = [];
+	const INTERVAL_MS = 100;
+	
+	// Find max time for bandwidth calculation
+	let maxTimeMs = 0;
+	for (const entry of entries) {
+		const endTime = entry._startTime + entry.time;
+		if (endTime > maxTimeMs) maxTimeMs = endTime;
+	}
+	
+	// Create time buckets
+	const numBuckets = Math.ceil(maxTimeMs / INTERVAL_MS) + 1;
+	const buckets = new Array(numBuckets).fill(0);
+	
+	// Distribute bytes across time based on receive timing
+	for (const entry of entries) {
+		const transferSize = entry.response._transferSize || entry.response.bodySize || 0;
+		if (transferSize <= 0) continue;
+		
+		// Assume bytes are received during the 'receive' phase
+		const receiveStart = entry._startTime + entry.timings.blocked + entry.timings.dns + 
+			entry.timings.connect + entry.timings.ssl + entry.timings.send + entry.timings.wait;
+		const receiveDuration = Math.max(entry.timings.receive, 1);
+		
+		// Distribute bytes across receive duration
+		const bytesPerMs = transferSize / receiveDuration;
+		const startBucket = Math.floor(receiveStart / INTERVAL_MS);
+		const endBucket = Math.floor((receiveStart + receiveDuration) / INTERVAL_MS);
+		
+		for (let b = startBucket; b <= endBucket && b < numBuckets; b++) {
+			const bucketStart = b * INTERVAL_MS;
+			const bucketEnd = (b + 1) * INTERVAL_MS;
+			const overlapStart = Math.max(receiveStart, bucketStart);
+			const overlapEnd = Math.min(receiveStart + receiveDuration, bucketEnd);
+			const overlapDuration = Math.max(0, overlapEnd - overlapStart);
+			buckets[b] += bytesPerMs * overlapDuration;
+		}
+	}
+	
+	// Convert to bandwidth data array
+	for (let i = 0; i < numBuckets; i++) {
+		bandwidthData.push({
+			time: i * INTERVAL_MS,
+			bytesIn: Math.round(buckets[i]),
+		});
+	}
 	
 	return {
 		log: {
@@ -984,20 +998,29 @@ function buildSimpleHar(networkEvents: any[], pageUrl: string, pageTimings?: { d
 				version: '1.0.0',
 			},
 			pages: [{
-				startedDateTime: new Date().toISOString(),
+				startedDateTime: new Date(navigationStartWallTime * 1000).toISOString(),
 				id: 'page_1',
 				title: pageUrl,
-				pageTimings: {
-					onContentLoad: pageTimings?.domContentLoaded ?? -1,
-					onLoad: pageTimings?.loadEvent ?? -1,
-					_domInteractive: pageTimings?.domInteractive ?? -1,
-					_firstPaint: pageTimings?.firstPaint ?? -1,
-					_firstContentfulPaint: pageTimings?.firstContentfulPaint ?? -1,
-				},
+				pageTimings,
 			}],
 			entries,
+			_bandwidth: bandwidthData,
 		},
 	};
+}
+
+// Parse query string from URL
+function parseQueryString(url: string): Array<{ name: string; value: string }> {
+	try {
+		const urlObj = new URL(url);
+		const params: Array<{ name: string; value: string }> = [];
+		urlObj.searchParams.forEach((value, name) => {
+			params.push({ name, value });
+		});
+		return params;
+	} catch {
+		return [];
+	}
 }
 
 function getNetworkConditions(network: string) {

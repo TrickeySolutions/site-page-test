@@ -325,6 +325,7 @@ export class Tenant extends DurableObject {
 		const socketCount = this.ctx.getWebSockets().length;
 		console.log('[Tenant WS] WebSocket accepted, total connections:', socketCount);
 
+		// Return WebSocket response with status 101 for upgrade
 		return new Response(null, { status: 101, webSocket: client });
 	}
 

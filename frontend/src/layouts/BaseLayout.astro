@@ -12,28 +12,67 @@ const { title } = Astro.props;
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="Web Performance Testing Platform on Cloudflare" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" href="/minime.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700&display=swap" rel="stylesheet" />
     <title>{title} | Site Page Test</title>
   </head>
-  <body class="min-h-screen bg-gray-50 text-gray-900">
-    <nav class="bg-cf-dark text-white shadow-lg">
+  <body class="min-h-screen bg-gray-50 text-gray-900 antialiased">
+    <nav class="bg-white border-b border-gray-200 sticky top-0 z-50">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div class="flex items-center justify-between h-16">
-          <div class="flex items-center">
-            <a href="/" class="flex items-center space-x-2">
-              <svg class="w-8 h-8 text-cf-orange" fill="currentColor" viewBox="0 0 24 24">
-                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" fill="none" />
-              </svg>
-              <span class="font-bold text-xl">Site Page Test</span>
+        <div class="flex justify-between h-16">
+          <div class="flex items-center min-w-0 flex-shrink">
+            <a href="/" class="flex items-center space-x-2 sm:space-x-3 min-w-0">
+              <img src="/minime.png" alt="Trickey.Solutions" class="h-8 sm:h-10 w-auto flex-shrink-0" />
+              <div class="flex flex-col min-w-0">
+                <span class="font-bold text-sm sm:text-lg tracking-tight bg-gradient-to-b from-green-500 via-lime-400 to-yellow-400 bg-clip-text text-transparent truncate" style="font-family: 'Orbitron', monospace;">Trickey.Solutions</span>
+                <span class="text-[10px] sm:text-xs text-gray-500 leading-tight">Web Performance Testing</span>
+              </div>
             </a>
           </div>
-          <div class="flex items-center space-x-4">
-            <a href="/dashboard" class="hover:text-cf-orange transition-colors">Dashboard</a>
-            <a href="/settings" class="hover:text-cf-orange transition-colors">Settings</a>
+          <!-- Desktop menu -->
+          <div class="hidden sm:flex items-center space-x-1">
+            <a href="/dashboard" class="px-3 py-2 text-sm font-medium text-gray-700 hover:text-orange-600 hover:bg-orange-50 rounded-md transition-colors">Dashboard</a>
+            <a href="/about" class="px-3 py-2 text-sm font-medium text-gray-700 hover:text-orange-600 hover:bg-orange-50 rounded-md transition-colors">About</a>
+          </div>
+          <!-- Mobile menu button -->
+          <div class="flex items-center sm:hidden">
+            <button type="button" id="mobile-menu-btn" class="p-2 rounded-md text-gray-700 hover:text-orange-600 hover:bg-orange-50 transition-colors" aria-expanded="false">
+              <span class="sr-only">Open menu</span>
+              <svg class="h-6 w-6" id="menu-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+              <svg class="h-6 w-6 hidden" id="close-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
           </div>
         </div>
       </div>
+      <!-- Mobile menu -->
+      <div class="hidden sm:hidden" id="mobile-menu">
+        <div class="px-2 pt-2 pb-3 space-y-1 border-t border-gray-200 bg-gray-50">
+          <a href="/dashboard" class="block px-3 py-2 text-base font-medium text-gray-700 hover:text-orange-600 hover:bg-orange-100 rounded-md transition-colors">Dashboard</a>
+          <a href="/about" class="block px-3 py-2 text-base font-medium text-gray-700 hover:text-orange-600 hover:bg-orange-100 rounded-md transition-colors">About</a>
+        </div>
+      </div>
     </nav>
+
+    <script>
+      const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+      const mobileMenu = document.getElementById('mobile-menu');
+      const menuIcon = document.getElementById('menu-icon');
+      const closeIcon = document.getElementById('close-icon');
+      
+      mobileMenuBtn?.addEventListener('click', () => {
+        const isOpen = mobileMenu?.classList.contains('hidden') === false;
+        mobileMenu?.classList.toggle('hidden');
+        menuIcon?.classList.toggle('hidden');
+        closeIcon?.classList.toggle('hidden');
+        mobileMenuBtn?.setAttribute('aria-expanded', String(!isOpen));
+      });
+    </script>
 
     <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
       <slot />
@@ -41,17 +80,26 @@ const { title } = Astro.props;
 
     <footer class="bg-gray-100 border-t mt-auto">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        <div class="flex items-center justify-between text-sm text-gray-500">
-          <p>Built on Cloudflare's Developer Platform</p>
-          <div class="flex items-center space-x-4">
-            <span>Workers</span>
+        <div class="flex flex-col gap-3 text-sm text-gray-500">
+          <p class="font-medium text-gray-700">Built on Cloudflare's Developer Platform</p>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <a href="https://workers.cloudflare.com/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Workers</a>
             <span>•</span>
-            <span>Durable Objects</span>
+            <a href="https://developers.cloudflare.com/durable-objects/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Durable Objects</a>
             <span>•</span>
-            <span>R2</span>
+            <a href="https://developers.cloudflare.com/r2/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">R2</a>
             <span>•</span>
-            <span>D1</span>
+            <a href="https://developers.cloudflare.com/d1/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">D1</a>
+            <span>•</span>
+            <a href="https://developers.cloudflare.com/workflows/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Workflows</a>
+            <span>•</span>
+            <a href="https://developers.cloudflare.com/containers/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Containers</a>
+            <span>•</span>
+            <a href="https://developers.cloudflare.com/analytics/analytics-engine/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Analytics Engine</a>
+            <span>•</span>
+            <a href="https://developers.cloudflare.com/workers/observability/" target="_blank" rel="noopener" class="text-orange-600 font-medium hover:text-orange-700 hover:underline">Observability</a>
           </div>
+          <p class="text-xs text-gray-400">Workflows for guaranteed execution • Containers for video generation • Analytics Engine for metrics</p>
         </div>
       </div>
     </footer>

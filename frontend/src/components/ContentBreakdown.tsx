@@ -12,6 +12,7 @@ interface HarEntry {
   };
   response: {
     status: number;
+    headers: Array<{ name: string; value: string }>;
     content: {
       size: number;
       mimeType: string;
@@ -77,6 +78,23 @@ function getDomain(url: string): string {
   }
 }
 
+// Get cache status from headers
+function getCacheStatus(headers: Array<{ name: string; value: string }>): { cfStatus?: string; cacheable: boolean } {
+  const cfCacheHeader = headers?.find(h => h.name.toLowerCase() === 'cf-cache-status');
+  const cacheControlHeader = headers?.find(h => h.name.toLowerCase() === 'cache-control');
+  
+  const cacheControl = cacheControlHeader?.value || '';
+  const isNoStore = /no-store/i.test(cacheControl);
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAge = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) : 0;
+  const cacheable = !isNoStore && maxAge > 0;
+  
+  return {
+    cfStatus: cfCacheHeader?.value,
+    cacheable,
+  };
+}
+
 export default function ContentBreakdown({ testId, tenantId }: ContentBreakdownProps) {
   const [harData, setHarData] = useState<{ log: { entries: HarEntry[] } } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -99,15 +117,23 @@ export default function ContentBreakdown({ testId, tenantId }: ContentBreakdownP
     fetchHar();
   }, [testId, tenantId]);
 
-  const { domainStats, typeStats, totalBytes, totalRequests } = useMemo(() => {
+  const { domainStats, typeStats, totalBytes, totalRequests, cacheStats } = useMemo(() => {
     if (!harData?.log?.entries) {
-      return { domainStats: [], typeStats: [], totalBytes: 0, totalRequests: 0 };
+      return { domainStats: [], typeStats: [], totalBytes: 0, totalRequests: 0, cacheStats: { cfHits: 0, cfMisses: 0, cacheable: 0, nonCacheable: 0, cfHitBytes: 0, cacheableBytes: 0 } };
     }
 
     const domains = new Map<string, DomainStats>();
     const types = new Map<string, ContentTypeStats>();
     let totalBytes = 0;
     let totalRequests = 0;
+    
+    // Cache stats
+    let cfHits = 0;
+    let cfMisses = 0;
+    let cacheable = 0;
+    let nonCacheable = 0;
+    let cfHitBytes = 0;
+    let cacheableBytes = 0;
 
     for (const entry of harData.log.entries) {
       const domain = getDomain(entry.request.url);
@@ -116,6 +142,23 @@ export default function ContentBreakdown({ testId, tenantId }: ContentBreakdownP
 
       totalBytes += bytes;
       totalRequests++;
+      
+      // Cache stats
+      const cache = getCacheStatus(entry.response?.headers || []);
+      if (cache.cfStatus) {
+        if (cache.cfStatus.toUpperCase() === 'HIT') {
+          cfHits++;
+          cfHitBytes += bytes;
+        } else {
+          cfMisses++;
+        }
+      }
+      if (cache.cacheable) {
+        cacheable++;
+        cacheableBytes += bytes;
+      } else {
+        nonCacheable++;
+      }
 
       // Domain stats
       if (!domains.has(domain)) {
@@ -140,6 +183,7 @@ export default function ContentBreakdown({ testId, tenantId }: ContentBreakdownP
       typeStats: Array.from(types.values()).sort((a, b) => b.bytes - a.bytes),
       totalBytes,
       totalRequests,
+      cacheStats: { cfHits, cfMisses, cacheable, nonCacheable, cfHitBytes, cacheableBytes },
     };
   }, [harData]);
 
@@ -223,10 +267,25 @@ export default function ContentBreakdown({ testId, tenantId }: ContentBreakdownP
         </div>
       </div>
 
-      <div className="flex items-center gap-2 mb-4 text-sm text-gray-400">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mb-4 text-sm text-gray-400">
         <span>{totalRequests} requests</span>
-        <span>•</span>
+        <span className="hidden sm:inline">•</span>
         <span>{formatBytes(totalBytes)} total</span>
+        {(cacheStats.cfHits > 0 || cacheStats.cfMisses > 0) && (
+          <>
+            <span className="hidden sm:inline">•</span>
+            <span className="flex items-center gap-1">
+              <span className="text-emerald-400">{cacheStats.cfHits} CF hits</span>
+              <span className="text-gray-500">({formatBytes(cacheStats.cfHitBytes)})</span>
+            </span>
+          </>
+        )}
+        {cacheStats.cacheable > 0 && (
+          <>
+            <span className="hidden sm:inline">•</span>
+            <span className="text-teal-400">{cacheStats.cacheable} cacheable</span>
+          </>
+        )}
       </div>
 
       {activeTab === 'types' && (

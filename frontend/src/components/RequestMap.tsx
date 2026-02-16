@@ -60,6 +60,33 @@ function getDomain(url: string): string {
   }
 }
 
+// Extract base domain (e.g., trickey.solutions from monstermasher.trickey.solutions)
+function getBaseDomain(hostname: string): string {
+  const parts = hostname.split('.');
+  // Handle common TLDs like .co.uk, .com.au etc
+  if (parts.length >= 3) {
+    const lastTwo = parts.slice(-2).join('.');
+    // Check if it looks like a two-part TLD
+    if (['co.uk', 'com.au', 'co.nz', 'com.br', 'co.jp'].includes(lastTwo)) {
+      return parts.slice(-3).join('.');
+    }
+  }
+  // Return last 2 parts for normal TLDs
+  return parts.length >= 2 ? parts.slice(-2).join('.') : hostname;
+}
+
+// Check if a domain belongs to the first party
+function isFirstPartyDomain(domain: string, pageUrl: string): boolean {
+  try {
+    const pageHostname = new URL(pageUrl).hostname;
+    const pageBaseDomain = getBaseDomain(pageHostname);
+    const domainBaseDomain = getBaseDomain(domain);
+    return pageBaseDomain === domainBaseDomain;
+  } catch {
+    return false;
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
   const k = 1024;
@@ -92,15 +119,16 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
     fetchHar();
   }, [testId, tenantId]);
 
-  const { nodes, edges, firstPartyDomain } = useMemo(() => {
+  const { nodes, edges, firstPartyDomain, pageUrl } = useMemo(() => {
     if (!harData?.log?.entries?.length) {
-      return { nodes: [], edges: [], firstPartyDomain: '' };
+      return { nodes: [], edges: [], firstPartyDomain: '', pageUrl: '' };
     }
 
     const entries = harData.log.entries;
     
-    // Find the first party domain (from the document request)
+    // Find the page URL (from the document request)
     const documentEntry = entries.find(e => e._resourceType === 'document');
+    const pageUrl = documentEntry?.request.url || entries[0]?.request.url || '';
     const firstPartyDomain = documentEntry ? getDomain(documentEntry.request.url) : '';
 
     // Build domain stats
@@ -119,7 +147,7 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
           domain,
           requests: 0,
           bytes: 0,
-          isFirstParty: domain === firstPartyDomain || domain.endsWith('.' + firstPartyDomain),
+          isFirstParty: isFirstPartyDomain(domain, pageUrl),
           resourceTypes: {},
           x: 0,
           y: 0,
@@ -142,7 +170,7 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
               domain: initiatorDomain,
               requests: 0,
               bytes: 0,
-              isFirstParty: initiatorDomain === firstPartyDomain || initiatorDomain.endsWith('.' + firstPartyDomain),
+              isFirstParty: isFirstPartyDomain(initiatorDomain, pageUrl),
               resourceTypes: {},
               x: 0,
               y: 0,
@@ -187,6 +215,7 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
       nodes,
       edges: Array.from(edgeMap.values()),
       firstPartyDomain,
+      pageUrl,
     };
   }, [harData]);
 
@@ -243,14 +272,14 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
         </div>
       </div>
 
-      <div className="flex gap-4">
+      <div className="flex flex-col lg:flex-row gap-4">
         {/* SVG Map */}
-        <div className="flex-1 bg-gray-800 rounded-lg overflow-hidden">
+        <div className="flex-1 bg-gray-800 rounded-lg overflow-hidden min-w-0">
           <svg
             ref={svgRef}
             viewBox="0 0 600 500"
             className="w-full h-auto"
-            style={{ minHeight: '400px' }}
+            style={{ minHeight: '300px' }}
           >
             <defs>
               <marker
@@ -352,7 +381,7 @@ export default function RequestMap({ testId, tenantId }: RequestMapProps) {
         </div>
 
         {/* Details Panel */}
-        <div className="w-64 flex-shrink-0">
+        <div className="w-full lg:w-64 flex-shrink-0">
           {selectedNode ? (
             <div className="bg-gray-800 rounded-lg p-4">
               <div className="flex items-center justify-between mb-3">

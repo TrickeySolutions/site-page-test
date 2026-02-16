@@ -330,16 +330,16 @@ export default function TestDetail({ testId, tenantId }: TestDetailProps) {
           <MetricsCards metrics={test.metrics_summary} />
 
           <div className="grid lg:grid-cols-2 gap-8">
-            <div className="card">
+            <div className="card overflow-hidden">
               <h2 className="text-xl font-semibold mb-4">Screenshot</h2>
               <div 
-                className="bg-gray-100 rounded-lg overflow-hidden cursor-pointer hover:opacity-90 transition-opacity relative group"
+                className="bg-gray-100 rounded-lg overflow-hidden cursor-pointer hover:opacity-90 transition-opacity relative group max-w-full"
                 onClick={() => setShowScreenshotModal(true)}
               >
                 <img
                   src={`/api/tenant/${tenantId}/tests/${test.test_id}/screenshot`}
                   alt="Page screenshot"
-                  className="w-full h-auto"
+                  className="w-full h-auto max-w-full object-contain"
                   loading="lazy"
                 />
                 <div className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover:bg-black/20 transition-colors">
@@ -350,9 +350,11 @@ export default function TestDetail({ testId, tenantId }: TestDetailProps) {
               </div>
             </div>
 
-            <div className="card">
+            <div className="card overflow-hidden">
               <h2 className="text-xl font-semibold mb-4">Video</h2>
-              <VideoPlayer testId={test.test_id} tenantId={tenantId} />
+              <div className="max-w-full overflow-hidden">
+                <VideoPlayer testId={test.test_id} tenantId={tenantId} />
+              </div>
             </div>
           </div>
 

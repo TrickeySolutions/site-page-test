@@ -20,17 +20,15 @@ export default {
 
 		// API routes - handled by Worker
 		if (path.startsWith('/api/')) {
-			// WebSocket upgrades must be returned directly without wrapping
-			const isWebSocketUpgrade = request.headers.get('Upgrade') === 'websocket';
-			
 			const response = await handleTenantAPI(path, request, env, ctx, traceContext);
 			
-			// Don't wrap WebSocket responses - they have special handling
-			if (isWebSocketUpgrade) {
+			// WebSocket responses must be returned directly without modification
+			// They have a special webSocket property that can't be reconstructed
+			if (response.webSocket) {
 				return response;
 			}
 			
-			// Record API metrics for non-WebSocket requests
+			// Record API metrics
 			const duration = Date.now() - startTime;
 			const tenantMatch = path.match(/^\/api\/tenant\/([^/]+)/);
 			metrics.recordApiRequest(request.method, path, response.status, duration, tenantMatch?.[1]);
@@ -243,53 +241,6 @@ async function handleTenantAPI(
 		});
 	}
 
-	// Console logs endpoint
-	const consoleMatch = path.match(/\/tests\/([^/]+)\/console$/);
-	if (consoleMatch && request.method === 'GET') {
-		const testId = consoleMatch[1];
-		
-		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
-		if (!testResponse.ok) return testResponse;
-
-		const test = await testResponse.json() as { r2_path: string };
-		const consoleKey = `${test.r2_path}/console.json`;
-
-		const consoleObject = await env.TEST_ARTIFACTS.get(consoleKey);
-		if (!consoleObject) {
-			// Return empty array if no console logs were captured
-			return new Response('[]', {
-				headers: { 'Content-Type': 'application/json' },
-			});
-		}
-
-		return new Response(consoleObject.body, {
-			headers: { 'Content-Type': 'application/json' },
-		});
-	}
-
-	// Vitals details endpoint
-	const vitalsMatch = path.match(/\/tests\/([^/]+)\/vitals-details$/);
-	if (vitalsMatch && request.method === 'GET') {
-		const testId = vitalsMatch[1];
-		
-		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
-		if (!testResponse.ok) return testResponse;
-
-		const test = await testResponse.json() as { r2_path: string };
-		const vitalsKey = `${test.r2_path}/vitals-details.json`;
-
-		const vitalsObject = await env.TEST_ARTIFACTS.get(vitalsKey);
-		if (!vitalsObject) {
-			return new Response('{}', {
-				headers: { 'Content-Type': 'application/json' },
-			});
-		}
-
-		return new Response(vitalsObject.body, {
-			headers: { 'Content-Type': 'application/json' },
-		});
-	}
-
 	// Screenshot endpoint
 	const screenshotMatch = path.match(/\/tests\/([^/]+)\/screenshot$/);
 	if (screenshotMatch && request.method === 'GET') {
@@ -322,6 +273,52 @@ async function handleTenantAPI(
 	if (statusMatch && request.method === 'GET') {
 		const testId = statusMatch[1];
 		return tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
+	}
+
+	// Console logs endpoint
+	const consoleMatch = path.match(/\/tests\/([^/]+)\/console$/);
+	if (consoleMatch && request.method === 'GET') {
+		const testId = consoleMatch[1];
+		
+		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
+		if (!testResponse.ok) return testResponse;
+
+		const test = await testResponse.json() as { r2_path: string };
+		const consoleKey = `${test.r2_path}/console.json`;
+
+		const consoleObject = await env.TEST_ARTIFACTS.get(consoleKey);
+		if (!consoleObject) {
+			return new Response(JSON.stringify([]), {
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+
+		return new Response(consoleObject.body, {
+			headers: { 'Content-Type': 'application/json' }
+		});
+	}
+
+	// Vitals details endpoint - detailed LCP, CLS, TBT data
+	const vitalsMatch = path.match(/\/tests\/([^/]+)\/vitals-details$/);
+	if (vitalsMatch && request.method === 'GET') {
+		const testId = vitalsMatch[1];
+		
+		const testResponse = await tenant.fetch(`http://tenant/tests/${testId}`, { method: 'GET' });
+		if (!testResponse.ok) return testResponse;
+
+		const test = await testResponse.json() as { r2_path: string };
+		const vitalsKey = `${test.r2_path}/vitals-details.json`;
+
+		const vitalsObject = await env.TEST_ARTIFACTS.get(vitalsKey);
+		if (!vitalsObject) {
+			return new Response(JSON.stringify({}), {
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+
+		return new Response(vitalsObject.body, {
+			headers: { 'Content-Type': 'application/json' }
+		});
 	}
 
 	// Video metadata endpoint
