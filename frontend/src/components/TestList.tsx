@@ -30,12 +30,18 @@ interface TestRecord {
   progress_step?: WorkflowStep;
   progress_percent?: number;
   created_at: string;
+  config?: {
+    viewport?: 'desktop' | 'mobile';
+    network?: 'cable' | '4g' | 'fast3g' | 'slow3g';
+  };
   metrics_summary?: {
     lcp?: number;
     fcp?: number;
     cls?: number;
     ttfb?: number;
-    score?: number;
+    scores?: {
+      performance?: number;
+    };
   };
 }
 
@@ -311,6 +317,27 @@ export default function TestList({ tenantId, initialTests }: TestListProps) {
                   <div className="text-sm font-medium text-gray-900 truncate max-w-xs" title={test.url}>
                     {test.url}
                   </div>
+                  {/* Config badges */}
+                  {test.config && (test.config.viewport === 'mobile' || (test.config.network && test.config.network !== 'cable')) && (
+                    <div className="flex gap-1 mt-1">
+                      {test.config.viewport === 'mobile' && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-xs bg-blue-100 text-blue-700 rounded">
+                          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z" />
+                          </svg>
+                          Mobile
+                        </span>
+                      )}
+                      {test.config.network && test.config.network !== 'cable' && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-xs bg-purple-100 text-purple-700 rounded">
+                          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                          </svg>
+                          {test.config.network === '4g' ? '4G' : test.config.network === 'fast3g' ? 'Fast 3G' : 'Slow 3G'}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </td>
                 <td className="px-4 py-4">
                   <StatusBadge 
@@ -320,7 +347,7 @@ export default function TestList({ tenantId, initialTests }: TestListProps) {
                   />
                 </td>
                 <td className="px-4 py-4">
-                  <ScoreBadge score={test.metrics_summary?.score} />
+                  <ScoreBadge score={test.metrics_summary?.scores?.performance} />
                 </td>
                 <td className="px-4 py-4 text-sm">
                   <MetricValue value={test.metrics_summary?.lcp} unit="ms" good={2500} bad={4000} />

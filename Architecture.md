@@ -1,6 +1,6 @@
 # Site Page Test - Architecture
 
-A private, multi-tenant web performance testing platform (similar to [WebPageTest](https://github.com/catchpoint/WebPageTest)) running entirely on Cloudflare. The system is serverless, scale-to-zero, and uses Durable Objects for tenant isolation.
+A multi-tenant web performance testing platform (similar to [WebPageTest](https://github.com/catchpoint/WebPageTest)) running entirely on Cloudflare. The system is serverless, scale-to-zero, and uses Durable Objects for tenant isolation.
 
 ---
 
@@ -8,7 +8,7 @@ A private, multi-tenant web performance testing platform (similar to [WebPageTes
 
 This project serves two purposes:
 1. **Practical Tool**: A powerful web performance testing platform for analyzing site load performance
-2. **Cloudflare Platform Showcase**: Demonstrates the full capabilities of Cloudflare's developer platform
+2. **Cloudflare Platform Showcase**: Demonstrates 10+ Cloudflare developer platform products working together
 
 ---
 
@@ -16,12 +16,15 @@ This project serves two purposes:
 
 | Component | Technology | Documentation |
 |-----------|------------|---------------|
+| **Compute** | Cloudflare Workers | [workers](https://workers.cloudflare.com/) |
 | **Orchestration** | Cloudflare Workflows | [workflows](https://developers.cloudflare.com/workflows/) |
 | **Browser Execution** | Browser Rendering API (Puppeteer) | [browser-rendering](https://developers.cloudflare.com/browser-rendering/) |
 | **Tenant State** | Durable Objects with SQLite | [durable-objects](https://developers.cloudflare.com/durable-objects/) |
 | **Media Processing** | Cloudflare Containers (FFmpeg) | [containers](https://developers.cloudflare.com/containers/) |
 | **Artifact Storage** | Cloudflare R2 | [r2](https://developers.cloudflare.com/r2/) |
 | **Global Index** | Cloudflare D1 | [d1](https://developers.cloudflare.com/d1/) |
+| **Metrics** | Analytics Engine | [analytics-engine](https://developers.cloudflare.com/analytics/analytics-engine/) |
+| **Debugging** | Observability (Traces/Logs) | [observability](https://developers.cloudflare.com/workers/observability/) |
 | **Frontend** | Astro (SSR on Workers) | [astro-cloudflare](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) |
 | **Real-time Updates** | Hibernatable WebSockets | [websockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) |
 
@@ -150,26 +153,29 @@ Each tenant has a unique ID. The DO stores:
 ```
 frontend/
 ├── astro.config.mjs              # Cloudflare adapter configuration
-├── wrangler.jsonc                # Bindings for local dev
+├── tailwind.config.mjs           # Tailwind CSS configuration
 ├── src/
 │   ├── layouts/
-│   │   └── BaseLayout.astro      # Shared chrome, navigation
+│   │   └── BaseLayout.astro      # Shared layout with Trickey.Solutions branding
 │   ├── pages/
 │   │   ├── index.astro           # Landing page (static)
 │   │   ├── dashboard.astro       # Test list (SSR)
-│   │   ├── settings.astro        # Tenant settings (SSR)
+│   │   ├── about.astro           # About/architecture page (static)
 │   │   └── test/
 │   │       └── [id].astro        # Test detail (SSR)
 │   ├── components/
 │   │   ├── TestForm.tsx          # React island - new test form
 │   │   ├── TestList.tsx          # React island - real-time test list
-│   │   ├── WaterfallChart.tsx    # React island - HAR waterfall
+│   │   ├── TestDetail.tsx        # React island - test result display
+│   │   ├── TestDetailWrapper.tsx # React wrapper for test detail page
+│   │   ├── HarViewer.tsx         # React island - HAR waterfall with cache/CF badges
 │   │   ├── MetricsCards.tsx      # React island - Web Vitals display
-│   │   └── VideoPlayer.tsx       # React island - filmstrip/video
+│   │   ├── ContentBreakdown.tsx  # React island - content analysis by domain/type
+│   │   └── ProcessTimeline.tsx   # React island - workflow progress visualization
 │   └── styles/
 │       └── global.css            # Tailwind CSS
 ├── public/
-│   └── assets/                   # Static assets
+│   └── minime.png                # Trickey.Solutions logo
 └── package.json
 ```
 
@@ -396,82 +402,128 @@ Per-tenant state manager:
 
 ---
 
-## 8. Migration Plan
+## 8. Feature Highlights
 
-### Phase 1: Foundation
-- [ ] Create `frontend/` directory with Astro project
-- [ ] Configure `@astrojs/cloudflare` adapter
-- [ ] Set up Tailwind CSS and React integration
-- [ ] Create base layout and routing structure
+### HAR Viewer
+The HarViewer component provides detailed network analysis:
+- **Waterfall Chart**: Visual timeline of all network requests with timing breakdowns
+- **Cache Status**: Badges showing Cloudflare cache hits (HIT/MISS/DYNAMIC) and cacheable resources
+- **Cloudflare Detection**: Orange cloud icon for requests served by Cloudflare
+- **Preload/Prefetch**: Highlights resources loaded via Link headers or early hints (103)
+- **Filtering**: Filter by resource type, search by URL, sort by various metrics
 
-### Phase 2: Core Pages
-- [ ] Migrate Dashboard page to Astro SSR
-- [ ] Migrate Test Detail page to Astro SSR
-- [ ] Implement React islands for interactive components
-- [ ] Add waterfall chart component (Chart.js or Recharts)
+### Content Breakdown
+Analyzes page content by domain and resource type:
+- **Domain Analysis**: Bandwidth usage per domain with visual breakdown
+- **Type Analysis**: Pie chart showing JS, CSS, images, fonts, etc.
+- **Cache Statistics**: CF cache hits, cacheable resources with byte savings
 
-### Phase 3: Real-time Updates
-- [ ] Add WebSocket support to Tenant DO
-- [ ] Implement hibernation handlers
-- [ ] Update Workflow to broadcast status changes
-- [ ] Connect React components to WebSocket
+### Video Recording
+Captures page load as video:
+- **High-FPS Capture**: Uses CDP screencast for smooth frame capture
+- **FFmpeg Processing**: Cloudflare Container runs FFmpeg to generate MP4
+- **Filmstrip Fallback**: Client-side filmstrip when video unavailable
+- **On-demand Generation**: Video generated on request to save processing
 
-### Phase 4: Polish
-- [ ] Implement proper error handling and loading states
-- [ ] Add authentication (Cloudflare Access or custom)
-- [ ] Performance optimization and caching
-- [ ] Documentation and deployment guide
-
-### Phase 5: Cleanup
-- [ ] Remove inline HTML/CSS/JS from `src/index.ts`
-- [ ] Refactor `index.ts` to API-only routes
-- [ ] Update wrangler.jsonc for Astro build output
+### Workflow Orchestration
+Cloudflare Workflows provide guaranteed execution:
+- **Automatic Retries**: Failed steps retry with exponential backoff
+- **State Persistence**: Workflow state survives Worker restarts
+- **Progress Tracking**: Real-time status updates via WebSockets
+- **Multi-step Pipeline**: Capture → Index → Video → Complete
 
 ---
 
-## 9. Development Setup
+## 9. Implementation Status
+
+| Phase | Status | Details |
+|-------|--------|---------|
+| **Foundation** | ✅ Complete | Astro project, Cloudflare adapter, Tailwind, base layout |
+| **Core Pages** | ✅ Complete | Dashboard, Test Detail, Landing page with React islands |
+| **Real-time Updates** | ✅ Complete | WebSocket support in Tenant DO, hibernation, broadcasts |
+| **Polish** | ✅ Complete | Error handling, loading states, documentation |
+| **Advanced Features** | ✅ Complete | Cache analysis, CF badges, preload detection, content breakdown |
+
+---
+
+## 10. Development Setup
 
 ### Prerequisites
+
+- Node.js 18+
+- Wrangler CLI
+- Cloudflare account with Workers Paid plan
+
+### Installation
 
 ```bash
 # Install dependencies
 npm install
 
-# For frontend development (after Phase 1)
-cd frontend && npm install
+# Install frontend dependencies
+cd frontend && npm install && cd ..
+
+# Create required resources (first time)
+wrangler d1 create site-page-test-db
+wrangler r2 bucket create test-artifacts
 ```
 
 ### Local Development
 
 ```bash
-# Backend (current)
+# Build frontend and run dev server
+cd frontend && npm run build && cd ..
 npm run dev
-
-# Frontend (after migration)
-cd frontend && npm run dev
 ```
 
 ### Deployment
 
 ```bash
-# Build and deploy
+# Deploy to Cloudflare
 npm run deploy
 ```
 
 ---
 
-## 10. Key Dependencies
+## 11. Key Dependencies
 
 **Backend:**
 - `@cloudflare/puppeteer` - Browser Rendering API
 - `@cloudflare/workers-types` - TypeScript types
 - `wrangler` - Cloudflare CLI
+- `hono` - Lightweight web framework
 
-**Frontend (planned):**
-- `astro` - Web framework
+**Frontend:**
+- `astro` - Web framework with SSR
 - `@astrojs/cloudflare` - Cloudflare adapter
 - `@astrojs/react` - React integration
 - `react` / `react-dom` - UI library
-- `tailwindcss` - Styling
-- `chart.js` or `recharts` - Charts
-- `perf-cascade` - HAR waterfall visualization
+- `tailwindcss` - Utility-first CSS
+
+---
+
+## 12. API Reference
+
+### Test Management
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/tenant/:id/tests` | GET | List all tests |
+| `/api/tenant/:id/tests` | POST | Create new test |
+| `/api/tenant/:id/tests/:testId` | GET | Get test details |
+| `/api/tenant/:id/tests/:testId` | DELETE | Delete test |
+
+### Artifacts
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/tenant/:id/tests/:testId/har` | GET | Get HAR file |
+| `/api/tenant/:id/tests/:testId/screenshot` | GET | Get screenshot |
+| `/api/tenant/:id/tests/:testId/video` | GET | Get video |
+| `/api/tenant/:id/tests/:testId/video` | POST | Generate video |
+
+### Real-time
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/tenant/:id/ws` | WebSocket | Real-time updates |
