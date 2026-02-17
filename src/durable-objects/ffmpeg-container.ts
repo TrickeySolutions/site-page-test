@@ -189,8 +189,15 @@ export class FFmpegContainer {
 
 				if (frameObject) {
 					const arrayBuffer = await frameObject.arrayBuffer();
-					// Convert to base64 for JSON transport
-					const base64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
+					// Convert to base64 for JSON transport (chunked to avoid stack overflow)
+					const bytes = new Uint8Array(arrayBuffer);
+					let binary = '';
+					const chunkSize = 8192;
+					for (let i = 0; i < bytes.length; i += chunkSize) {
+						const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+						binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+					}
+					const base64 = btoa(binary);
 					framesData.push(base64);
 				}
 				
@@ -278,7 +285,12 @@ export class FFmpegContainer {
 				console.log(`[FFmpegDO] Received video from container: ${result.videoSize} bytes`);
 				
 				const videoKey = `${r2Path}/video.mp4`;
-				const videoData = Uint8Array.from(atob(result.video), c => c.charCodeAt(0));
+				// Decode base64 in chunks to avoid stack overflow
+				const binaryString = atob(result.video);
+				const videoData = new Uint8Array(binaryString.length);
+				for (let i = 0; i < binaryString.length; i++) {
+					videoData[i] = binaryString.charCodeAt(i);
+				}
 				
 				await (this.env as any).TEST_ARTIFACTS.put(videoKey, videoData, {
 					httpMetadata: { contentType: 'video/mp4' }
